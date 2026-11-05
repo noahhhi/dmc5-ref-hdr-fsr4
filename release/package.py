@@ -21,6 +21,8 @@ files['LICENSES/Project-MIT.txt'] = (root/'LICENSE').read_bytes()
 for folder, prefix in [(root/'LICENSES','LICENSES'),(root/'src/shim','LICENSES/FSR4Injector-source')]:
     for path in sorted(folder.rglob('*')):
         if path.is_file() and not path.is_symlink(): files[prefix+'/'+path.relative_to(folder).as_posix()] = path.read_bytes()
+for name in ('optional-components.py','optional-components.ps1','fsr4_dll.py'):
+    files['TOOLS/'+name] = (root/'tools'/name).read_bytes()
 files['SHA256SUMS'] = ''.join(hashlib.sha256(data).hexdigest()+'  '+name+'\n' for name,data in sorted(files.items())).encode()
 out = root/'release/dist';out.mkdir(exist_ok=True)
 archive = out/('dmc5-ref-hdr-fsr4-'+a.version+'.zip')

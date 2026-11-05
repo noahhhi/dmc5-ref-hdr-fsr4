@@ -1,7 +1,7 @@
 DMC5 REFramework HDR + FSR4 — v1.0.0
 
 Close DevilMayCry5.exe before installation. Back up all files with matching names.
-Place this archive's contents next to DevilMayCry5.exe. Preserve an existing
+Place this archive's contents (except TOOLS) next to DevilMayCry5.exe. Preserve an existing
 reframework/hdr_tone_curve.ini; save the new template as hdr_tone_curve.ini.new.
 Use install.sh / install.ps1 for SHA validation, backup and latest-backup rollback.
 The scripts never edit Steam launch options or your re2_fw_config.txt.
@@ -10,7 +10,15 @@ IMPORTANT: amdxcffx64.dll is NOT included. It is an AMD driver component under t
 AMD Software EULA, not the SDK redistribution license. Obtain legally from AMD
 Adrenalin 26.10.1 / https://github.com/Rayekkk/FSR4Injector and place in game root.
 Verified SHA256: c33a287f3048bf02311cae430b6a977500b94ca7b315cd7bff751e6b03e483e3
-Without this file, DirectFSR4 cannot run. No AMD EULA is accepted on your behalf.
+Without this file, DirectFSR4 cannot run. The installer defaults to selecting AMD
+in interactive mode, reuses a matching local file, or downloads about 43 MiB from
+AMD after your explicit EULA consent. It directly calls the unmodified BSD-licensed
+FSR4Injector downloader; it does not download/run the complete AMD installer.
+On Windows only this download step needs Python 3.8+ with lzma. Existing matching
+AMD files and NVIDIA/Intel downloads do not require Python on Windows.
+Unattended: --with-all --accept-eula (PowerShell: -WithAll -AcceptEula), only if you
+agree to all selected publishers' terms. No components are selected by default
+in unattended mode. No EULA is accepted on your behalf.
 
 Linux / Proton launch options (Steam > Properties > General):
 WINEDLLOVERRIDES="dxgi=n,b;amdxc64=n,b" %COMMAND%
@@ -37,7 +45,12 @@ PDPerfPlugin: consult praydog/REFramework official pd-upscaler release/nightly
 instructions; ordinary mainline nightly is NOT guaranteed to include it.
 Insert > TemporalUpscaler > disable Direct FSR4 > restart > Upscale Type.
 FSR/XeSS display Native AA; DLSS displays DLAA. Missing optional DLLs are reported,
-not installed automatically. DLSS/XeSS rendering has not been tested here.
+not silently installed. NVIDIA/Intel downloads are optional and default to official
+GitHub releases; curated DLSS Swapper versions can be explicitly selected.
+PDPerfPlugin is never downloaded. DLSS/XeSS rendering has not been tested here.
+Downloaded components are recorded in the same backup with URL, version and SHA256;
+uninstall restores original DLLs or deletes only newly introduced files.
+TOOLS contains hash-verified installer helpers, not runtime game components.
 
 Licenses: our increments MIT (noahhhi); REFramework MIT (praydog); RenoDX MIT
 (clshortfuse / Carlos Lopez Jr.; DMC5 port Musa Haji). AMD SDK 2.3.0 loader and

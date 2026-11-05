@@ -9,12 +9,16 @@ param(
     [switch]$MoveConflicts,
     [switch]$NonInteractive,
     [string]$ArchiveUrl,
-    [string]$Sha256
+    [string]$Sha256,
+    [switch]$WithAmdFsr4, [switch]$WithDlss, [switch]$WithXess, [switch]$WithAll,
+    [switch]$AcceptEula, [switch]$AcceptAmdEula, [switch]$AcceptDlssLicense, [switch]$AcceptXessLicense,
+    [ValidateSet('official','swapper')][string]$ComponentSource = 'official',
+    [string]$DlssTag = 'latest', [string]$XessTag = 'latest'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Version = 'v1.0.0'
-$PinnedSha256 = 'baf53cbe0478ea186ae16287485e6f60173f7da1c221b52274f5877924790dbc'
+$PinnedSha256 = '33d5c48613eac1e31434a13b6c4ee714305e33bdbb9345dc2af2b23d351d2b01'
 $Ini = 'reframework/hdr_tone_curve.ini'
 $OnWindows = $env:OS -eq 'Windows_NT'
 
@@ -98,7 +102,10 @@ function Restore-Backup([string]$Game, [string]$Backup, $Records) {
     }
     foreach ($r in $Records) {
         $dest = Get-SafePath $Game $r.path
-        if ($r.existed) { Copy-Safe (Get-SafePath (Join-Path $Backup 'files') $r.path) $dest }
+        if ($r.existed) {
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-Sha $dest) -eq $r.original_sha256) { continue }
+            Copy-Safe (Get-SafePath (Join-Path $Backup 'files') $r.path) $dest
+        }
         elseif (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
     }
 }
@@ -153,7 +160,7 @@ try {
             if ($entry.FullName.EndsWith('/')) { continue }
             $name = $entry.FullName
             $dest = Get-SafePath $payload $name
-            $allowed = $name -in @('dinput8.dll','amd_fidelityfx_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amdxc64.dll',$Ini,'README_INSTALL.txt','SHA256SUMS') -or $name.StartsWith('LICENSES/', [StringComparison]::Ordinal)
+            $allowed = $name -in @('dinput8.dll','amd_fidelityfx_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amdxc64.dll',$Ini,'README_INSTALL.txt','SHA256SUMS') -or $name.StartsWith('LICENSES/', [StringComparison]::Ordinal) -or $name -in @('TOOLS/optional-components.py','TOOLS/optional-components.ps1','TOOLS/fsr4_dll.py')
             if (-not $allowed -or $names.ContainsKey($name) -or (($entry.ExternalAttributes -shr 16) -band 0xf000) -eq 0xa000) { throw "Unexpected archive entry: $name" }
             if ($entry.Length -gt 256MB) { throw 'Oversized archive entry.' }
             $names[$name] = $true
@@ -170,6 +177,21 @@ try {
     }
     if (-not $listed.ContainsKey('dinput8.dll') -or -not $listed.ContainsKey($Ini) -or $listed.Count -ne ($names.Count - 1)) { throw 'Incomplete payload manifest.' }
     foreach ($name in $names.Keys) { if ($name -ne 'SHA256SUMS' -and -not $listed.ContainsKey($name)) { throw 'Unlisted payload file.' } }
+    $components = @{}
+    $optional = Join-Path $temp 'optional'
+    $interactive = -not $NonInteractive -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+    if ($WithAmdFsr4 -or $WithDlss -or $WithXess -or $WithAll -or $interactive) {
+        $helper = Get-SafePath $payload 'TOOLS/optional-components.ps1'
+        if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'This release lacks optional-component helpers.' }
+        $options = @{ OutputDir=$optional; GameDir=$game; Interactive=$interactive; DryRun=[bool]$DryRun; WithAmdFsr4=[bool]$WithAmdFsr4; WithDlss=[bool]$WithDlss; WithXess=[bool]$WithXess; WithAll=[bool]$WithAll; AcceptAmdEula=([bool]$AcceptAmdEula -or [bool]$AcceptEula); AcceptDlssLicense=([bool]$AcceptDlssLicense -or [bool]$AcceptEula); AcceptXessLicense=([bool]$AcceptXessLicense -or [bool]$AcceptEula); ComponentSource=$ComponentSource; DlssTag=$DlssTag; XessTag=$XessTag }
+        & $helper @options
+        $rows = @([IO.File]::ReadAllText((Join-Path $optional 'components.json')) | ConvertFrom-Json)
+        foreach ($row in $rows) {
+            if ($row.path -notin @('amdxcffx64.dll','nvngx_dlss.dll','libxess.dll') -or $components.ContainsKey($row.path)) { throw 'Unexpected optional component.' }
+            if ((Get-Sha (Get-SafePath $optional $row.path)) -ne $row.sha256) { throw 'Optional component SHA256 mismatch.' }
+            $components[$row.path]=$row
+        }
+    }
     $conflicts = @('dxgi.dll','OptiScaler.dll','OptiScaler.asi','OptiScaler.ini') | Where-Object { Test-Path -LiteralPath (Join-Path $game $_) }
     $move = [bool]$MoveConflicts
     if ($conflicts) {
@@ -180,15 +202,22 @@ try {
         if (-not $move) { Write-Warning 'Conflicts left untouched; pure REF is recommended.' }
     }
     $operations = @()
-    foreach ($name in ($names.Keys | Sort-Object)) {
+    foreach ($name in ($names.Keys | Where-Object { -not $_.StartsWith('TOOLS/') } | Sort-Object)) {
         $destName = $name
         if ($name -eq $Ini -and (Test-Path -LiteralPath (Join-Path $game $Ini))) { $destName = $Ini + '.new' }
         $dest = Get-SafePath $game $destName
         if ((Test-Path -LiteralPath $dest) -and -not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Not a file: $dest" }
         $operations += [PSCustomObject]@{ Path = $destName; Source = Join-Path $payload $name }
     }
+    foreach ($name in ($components.Keys | Sort-Object)) {
+        $dest = Get-SafePath $game $name
+        if ((Test-Path -LiteralPath $dest) -and -not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Not a file: $dest" }
+        $operations += [PSCustomObject]@{ Path=$name; Source=(Get-SafePath $optional $name) }
+    }
     if ($move) { foreach ($name in $conflicts) { $null = Get-SafePath $game $name; $operations += [PSCustomObject]@{ Path = $name; Source = $null } } }
-    Write-Host "Validated archive. Files to install: $($names.Count)"
+    $installedHashes = @($operations | Where-Object { $null -ne $_.Source -and $_.Path -ne 'SHA256SUMS' } | ForEach-Object { (Get-Sha $_.Source)+'  '+$_.Path })
+    [IO.File]::WriteAllText((Join-Path $payload 'SHA256SUMS'),(($installedHashes -join "`n")+"`n"))
+    Write-Host "Validated archive and optional components. Planned operations: $($operations.Count)"
     if ($DryRun) { Write-Host 'Dry-run: no game files changed.' }
     else {
         Assert-GameStopped
@@ -204,9 +233,11 @@ try {
                 $hash = Get-Sha $dest
                 Copy-Safe $dest (Get-SafePath (Join-Path $backup 'files') $op.Path)
             }
-            $records += [PSCustomObject]@{ path = $op.Path; existed = [bool]$existed; original_sha256 = $hash }
+            $record = @{ path=$op.Path; existed=[bool]$existed; original_sha256=$hash }
+            if ($components.ContainsKey($op.Path)) { $record['component']=$components[$op.Path] }
+            $records += [PSCustomObject]$record
         }
-        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), (ConvertTo-Json -InputObject @($records) -Depth 5))
+        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), (ConvertTo-Json -InputObject @($records) -Depth 12))
         try {
             foreach ($op in $operations) {
                 $dest = Get-SafePath $game $op.Path
@@ -218,15 +249,20 @@ try {
         Write-Host "Installed. Backup: $backup"
         Write-Host 'Existing HDR INI preserved; updated template saved as hdr_tone_curve.ini.new.'
     }
-    Write-Host 'Windows: no WINEDLLOVERRIDES needed. Steam launch options are not modified.'
-    if ($Full) { Write-Host 'Full model requested: set user environment FSR4I_FAMILY=143 and FSR4I_REV=40, then fully exit/restart Steam. Windows hardware/shim support is untested.' }
-    Write-Host 'Windows Steam launch options do NOT support POSIX VAR=value syntax. Use Windows Environment Variables, then restart Steam.'
-    Write-Host 'Insert > TemporalUpscaler > disable Direct FSR4 > restart > Upscale Type for optional DLSS/XeSS.'
-    Write-Host 'PDPerfPlugin.dll: praydog/REFramework-nightly upscaler build (check assets); nvngx_dlss.dll: NVIDIA DLSS SDK; libxess.dll: Intel XeSS SDK. Put DLLs next to DevilMayCry5.exe.'
-    foreach ($name in @('PDPerfPlugin.dll','nvngx_dlss.dll','libxess.dll','amdxcffx64.dll')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $game $name) -PathType Leaf)) { Write-Warning "Missing optional/user-supplied $name" }
+    Write-Host 'Summary: REF + HDR + DirectFSR4 core installed (or validated in dry-run).'
+    foreach ($row in $components.Values) { Write-Host ('  '+$row.path+': '+$row.version) }
+    Write-Host 'Windows launch options: leave blank. No WINEDLLOVERRIDES is required. Steam settings are unchanged.'
+    if ($Full) { Write-Host 'Full model: set user environment FSR4I_FAMILY=143 and FSR4I_REV=40, then restart Steam. Windows hardware/shim support is untested.' }
+    Write-Host 'In game: Insert > TemporalUpscaler. New installs default to Direct FSR4 + Native AA.'
+    Write-Host 'For DLSS/XeSS: disable Direct FSR4, restart the game, then choose Upscale Type.'
+    if (($components.ContainsKey('nvngx_dlss.dll') -or $components.ContainsKey('libxess.dll')) -and -not (Test-Path -LiteralPath (Join-Path $game 'PDPerfPlugin.dll'))) {
+        Write-Warning 'DLSS/XeSS still need your compatible PDPerfPlugin.dll. It is not downloaded automatically.'
     }
-    Write-Warning 'DirectFSR4 requires amdxcffx64.dll, NOT bundled (AMD driver EULA). Obtain legally from AMD Adrenalin 26.10.1 / https://github.com/Rayekkk/FSR4Injector . Never download random DLLs.'
+    if (-not $DryRun -and -not (Test-Path -LiteralPath (Join-Path $game 'amdxcffx64.dll'))) { Write-Warning 'DirectFSR4 is not ready: rerun with -WithAmdFsr4 to obtain the required AMD file.' }
+    Write-Host ("Uninstall: & ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/noahhhi/dmc5-ref-hdr-fsr4/main/install.ps1'))) -Uninstall -GameDir '"+$game.Replace("'","''")+"'")
+
+} catch {
+    throw ('Installation stopped: '+$_.Exception.Message+' Close DMC5 before retrying. For download errors check your connection; for checksum/signature errors use the official source and never bypass verification. Check folder write permissions if a file could not be written. Any backup already created is retained.')
 } finally {
     if ($temp -and (Test-Path -LiteralPath $temp)) { Remove-Item -LiteralPath $temp -Recurse -Force }
     Remove-Item -LiteralPath $lock -Force
