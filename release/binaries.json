@@ -1,0 +1,32 @@
+{
+  "dinput8.dll": {
+    "sha256": "736c22277d55021e9cc1d277f6cf5f54b0f9f88d3c5b7eb6953bc321c51e7bca",
+    "bytes": 28721664,
+    "source": "Custom REFramework, baseline 8c209b1f79e27fbe96724bf1486b418646d11a77 + patches/reframework.patch",
+    "license": "MIT + embedded third-party notices"
+  },
+  "amd_fidelityfx_dx12.dll": {
+    "sha256": "e2d85aa05a9bd9ed8b38935fdf5199372cca6f74c12015143bb6f945ee1608aa",
+    "bytes": 26376,
+    "source": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.3.0/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll",
+    "license": "AMD SDK 2.3.0 binary redistribution license; filename only changed"
+  },
+  "amd_fidelityfx_upscaler_dx12.dll": {
+    "sha256": "d0dcccc74a43c44ba435b7a369b456e0970d8a4464e4bd683119b374f2c9fb46",
+    "bytes": 28761864,
+    "source": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.3.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll",
+    "license": "AMD SDK 2.3.0 binary redistribution license"
+  },
+  "amdxc64.dll": {
+    "sha256": "2d8b628dc633b1b2018ad3d205a2ec658be2e21df6b3d30c0accb84020531612",
+    "bytes": 42496,
+    "source": "https://github.com/Rayekkk/FSR4Injector/blob/f218a59185f8e48db6670d0e56313b265ce0a3bf/bin/amdxc64.dll",
+    "license": "LGPL-2.1-or-later; unmodified; complete corresponding source in src/shim"
+  },
+  "reframework/hdr_tone_curve.ini": {
+    "sha256": "4f5308896fe4fb89b605b007d1f1d2f13dcf6781ba4c6c48cedede14abeb8d46",
+    "bytes": 4483,
+    "source": "Custom curve defaults, generated from the verified native HDR package",
+    "license": "MIT"
+  }
+}

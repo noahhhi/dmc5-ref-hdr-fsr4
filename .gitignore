@@ -1,0 +1,12 @@
+*.dll
+*.exe
+*.pdb
+*.obj
+__pycache__/
+release/payload/
+release/dist/
+tests/work/
+.DS_Store
+*.zip
+*.7z
+*.tar.gz

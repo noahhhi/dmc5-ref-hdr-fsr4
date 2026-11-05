@@ -1,0 +1,5 @@
+Unmodified shim from Rayekkk/FSR4Injector commit f218a59185f8e48db6670d0e56313b265ce0a3bf.
+https://github.com/Rayekkk/FSR4Injector/tree/f218a59185f8e48db6670d0e56313b265ce0a3bf/shim
+LGPL-2.1-or-later. See COPYING.LIB and ../../LICENSES/FSR4Injector-NOTICE.txt.
+To rebuild with x86_64-w64-mingw32-gcc: bash build.sh. No AMD proprietary DLL is needed just to compile.
+The included DLL is the upstream binary, not a modified or locally rebuilt version.

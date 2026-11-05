@@ -1,0 +1,156 @@
+--- a/src/mods/Hooks.cpp
++++ b/src/mods/Hooks.cpp
+@@ -122,26 +122,26 @@
+ }
+ 
+ #define LAYER_HOOK_BODY(x, x2, x3) \
+-void Hooks::RenderLayerHook<sdk::renderer::layer::##x2##>::##x3##(sdk::renderer::layer::##x2##* layer, void* render_ctx) {\
++template<> void Hooks::RenderLayerHook<sdk::renderer::layer::x2>::x3(sdk::renderer::layer::x2* layer, void* render_ctx) {\
+     if (!g_framework->is_ready()) {\
+-        auto original_func = g_hook->m_layer_hooks.##x##.##x3##_hook->get_original<decltype(RenderLayerHook<sdk::renderer::layer::##x2##>::##x3##)>();\
++        auto original_func = g_hook->m_layer_hooks.x.x3##_hook->get_original<decltype(RenderLayerHook<sdk::renderer::layer::x2>::x3)>();\
+         original_func(layer, render_ctx); \
+         return; \
+     } \
+     bool any_false = false; \
+     const auto& mods = g_framework->get_mods()->get_mods(); \
+     for (auto& mod : mods) { \
+-        const auto result = mod->on_pre_##x##_layer_##x3##(layer, render_ctx); \
++        const auto result = mod->on_pre_##x##_layer_##x3(layer, render_ctx); \
+         if (!result) { \
+             any_false = true; \
+         } \
+     } \
+     if (!any_false) { \
+-        auto original_func = g_hook->m_layer_hooks.##x##.##x3##_hook->get_original<decltype(RenderLayerHook<sdk::renderer::layer::##x2##>::##x3##)>();\
++        auto original_func = g_hook->m_layer_hooks.x.x3##_hook->get_original<decltype(RenderLayerHook<sdk::renderer::layer::x2>::x3)>();\
+         original_func(layer, render_ctx); \
+     } \
+     for (auto& mod : mods) { \
+-        mod->on_##x##_layer_##x3##(layer, render_ctx); \
++        mod->on_##x##_layer_##x3(layer, render_ctx); \
+     }\
+ }
+ 
+--- a/src/Mod.hpp
++++ b/src/Mod.hpp
+@@ -438,10 +438,10 @@
+ 
+ // Render layer hooks
+ #define MAKE_LAYER_CALLBACK(T, x) \
+-    virtual bool on_pre_##x ##_layer_draw(sdk::renderer::layer::##T * layer, void* render_context) { return true; }; \
+-    virtual void on_##x ##_layer_draw(sdk::renderer::layer::##T * layer, void* render_context) {}; \
+-    virtual bool on_pre_ ##x ##_layer_update(sdk::renderer::layer::##T * layer, void* render_context) { return true; }; \
+-    virtual void on_##x ##_layer_update(sdk::renderer::layer::##T * layer, void* render_context) {};
++    virtual bool on_pre_##x ##_layer_draw(sdk::renderer::layer::T * layer, void* render_context) { return true; }; \
++    virtual void on_##x ##_layer_draw(sdk::renderer::layer::T * layer, void* render_context) {}; \
++    virtual bool on_pre_ ##x ##_layer_update(sdk::renderer::layer::T * layer, void* render_context) { return true; }; \
++    virtual void on_##x ##_layer_update(sdk::renderer::layer::T * layer, void* render_context) {};
+ 
+ class Mod {
+ protected:
+--- a/include/reframework/API.hpp
++++ b/include/reframework/API.hpp
+@@ -34,7 +34,7 @@
+ 
+ class API {
+ private:
+-    static inline std::unique_ptr<API> s_instance{};
++    static std::unique_ptr<API> s_instance;
+ 
+ public:
+     struct TDB;
+@@ -1088,3 +1088,5 @@
+     std::recursive_mutex m_lua_mtx{};
+ };
+ }
++
++inline std::unique_ptr<reframework::API> reframework::API::s_instance{};
+--- a/shared/sdk/RETypeDB.hpp
++++ b/shared/sdk/RETypeDB.hpp
+@@ -1951,7 +1951,7 @@
+     // We cast all to the compiled-in (tdb84) return type so auto* deduction works.
+ 
+ #define TDB_DISPATCH_PTR(field) \
+-    using _ret = decltype(reinterpret_cast<const sdk::tdb84::TDB*>(nullptr)->field); \
++    using _ret = std::decay_t<decltype(static_cast<const sdk::tdb84::TDB*>(nullptr)->field)>; \
+     switch (sdk::GameIdentity::get().tdb_ver()) { \
+     case 66: case 67: return (_ret)reinterpret_cast<const sdk::tdb67::TDB*>(this)->field; \
+     case 69:          return (_ret)reinterpret_cast<const sdk::tdb69::TDB*>(this)->field; \
+@@ -1967,7 +1967,7 @@
+     }
+ 
+ #define TDB_DISPATCH_PTR_69(field) \
+-    using _ret = decltype(reinterpret_cast<const sdk::tdb84::TDB*>(nullptr)->field); \
++    using _ret = std::decay_t<decltype(static_cast<const sdk::tdb84::TDB*>(nullptr)->field)>; \
+     switch (sdk::GameIdentity::get().tdb_ver()) { \
+     case 66: case 67: return (_ret)nullptr; \
+     case 69:          return (_ret)reinterpret_cast<const sdk::tdb69::TDB*>(this)->field; \
+--- a/src/D3D12Hook.hpp
++++ b/src/D3D12Hook.hpp
+@@ -134,7 +134,7 @@
+         bool setup{ false };
+     };
+ 
+-    static inline Streamline s_streamline{};
++    static Streamline s_streamline;
+ 
+     // This is static because unhooking it seems to cause a crash sometimes
+     static inline std::unique_ptr<PointerHook> s_create_swapchain_hook{};
+@@ -153,3 +153,5 @@
+     static HRESULT WINAPI create_swapchain(IDXGIFactory4* factory, IUnknown* device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* p_fullscreen_desc, IDXGIOutput* p_restrict_to_output, IDXGISwapChain** swap_chain);
+ };
+ 
++
++inline D3D12Hook::Streamline D3D12Hook::s_streamline{};
+--- a/shared/sdk/RENativeArray.hpp
++++ b/shared/sdk/RENativeArray.hpp
+@@ -58,7 +58,7 @@
+ 
+         if (new_size == 0) {
+             clear();
+-            return;
++            return true;
+         }
+ 
+         if (new_size > num_allocated) {
+@@ -236,7 +236,7 @@
+ 
+         if (new_size == 0) {
+             clear();
+-            return;
++            return true;
+         }
+ 
+         if (new_size > num_allocated || elements == nullptr) {
+--- a/shared/sdk/REManagedObject.hpp
++++ b/shared/sdk/REManagedObject.hpp
+@@ -79,7 +79,7 @@
+ 
+         params->params.in_data = (void***)&arg;
+ 
+-        method_func(&params->params, sdk::get_thread_context());
++        method_func(&params->params, reinterpret_cast<::REThreadContext*>(sdk::get_thread_context()));
+         return std::move(params);
+     }
+ 
+--- a/dependencies/nlohmann/json.hpp
++++ b/dependencies/nlohmann/json.hpp
+@@ -16753,7 +16753,7 @@
+         // erase thousands separator
+         if (thousands_sep != '\0')
+         {
+-            auto* const end = std::remove(number_buffer.begin(),
++            auto const end = std::remove(number_buffer.begin(),
+                                           number_buffer.begin() + len, thousands_sep);
+             std::fill(end, number_buffer.end(), '\0');
+             JSON_ASSERT((end - number_buffer.begin()) <= len);
+@@ -16763,7 +16763,7 @@
+         // convert decimal point to '.'
+         if (decimal_point != '\0' && decimal_point != '.')
+         {
+-            auto* const dec_pos = std::find(number_buffer.begin(), number_buffer.end(), decimal_point);
++            auto const dec_pos = std::find(number_buffer.begin(), number_buffer.end(), decimal_point);
+             if (dec_pos != number_buffer.end())
+             {
+                 *dec_pos = '.';
