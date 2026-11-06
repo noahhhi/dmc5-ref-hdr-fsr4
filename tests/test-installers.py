@@ -6,7 +6,7 @@ p=argparse.ArgumentParser();p.add_argument('--pwsh',required=True);a=p.parse_arg
 root=Path(__file__).resolve().parents[1]
 work=root/'tests/work';work.mkdir(exist_ok=True)
 work=Path(tempfile.mkdtemp(prefix='run-',dir=work))
-archive=root/'release/dist/dmc5-ref-hdr-fsr4-v1.0.0.zip'
+archive=root/'release/dist/dmc5-ref-hdr-fsr4-v1.1.0.zip'
 sha=hashlib.sha256(archive.read_bytes()).hexdigest()
 results=[]
 

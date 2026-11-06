@@ -17,8 +17,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$Version = 'v1.0.0'
-$PinnedSha256 = '33d5c48613eac1e31434a13b6c4ee714305e33bdbb9345dc2af2b23d351d2b01'
+$Version = 'v1.1.0'
+$PinnedSha256 = '645675ffdab44c91b5713d3e2644eaf107e55f3f66656e400b7b110e78734421'
 $Ini = 'reframework/hdr_tone_curve.ini'
 $OnWindows = $env:OS -eq 'Windows_NT'
 
@@ -137,8 +137,16 @@ try {
     if ($ArchiveUrl -or $Sha256) {
         if (-not $ArchiveUrl -or $Sha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Override requires -ArchiveUrl and 64-digit -Sha256.' }
     } else {
-        $ArchiveUrl = "https://github.com/noahhhi/dmc5-ref-hdr-fsr4/releases/download/$Version/dmc5-ref-hdr-fsr4-$Version.zip"
-        $Sha256 = $PinnedSha256
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $sums = (Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/noahhhi/dmc5-ref-hdr-fsr4/releases/latest/download/SHA256SUMS').Content
+        if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+        $rows = [regex]::Matches([string]$sums, '(?m)^([a-fA-F0-9]{64})  (dmc5-ref-hdr-fsr4-(v[0-9]+\.[0-9]+\.[0-9]+)\.zip)\r?$')
+        if ($rows.Count -ne 1) { throw 'Latest release checksum manifest is invalid or ambiguous.' }
+        $Sha256 = $rows[0].Groups[1].Value
+        $Version = $rows[0].Groups[3].Value
+        $filename = $rows[0].Groups[2].Value
+        $ArchiveUrl = "https://github.com/noahhhi/dmc5-ref-hdr-fsr4/releases/download/$Version/$filename"
+        Write-Host "Latest release: $Version"
     }
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('dmc5-ref-download-' + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($temp) | Out-Null

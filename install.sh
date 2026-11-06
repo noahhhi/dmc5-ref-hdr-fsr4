@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # MIT, Copyright (c) 2026 noahhhi
 set -euo pipefail
-VERSION=v1.0.0
+VERSION=v1.1.0
 REPO=noahhhi/dmc5-ref-hdr-fsr4
-SHA256=33d5c48613eac1e31434a13b6c4ee714305e33bdbb9345dc2af2b23d351d2b01
+SHA256=645675ffdab44c91b5713d3e2644eaf107e55f3f66656e400b7b110e78734421
 GAME_DIR='' ARCHIVE_URL='' EXPECTED='' ACTION=install DRY=0 FULL=0 MOVE=0 NONINTERACTIVE=0
 OPTIONAL_ARGS=()
 usage() { cat <<'HELP'
@@ -43,13 +43,12 @@ for dep in python3 curl; do command -v "$dep" >/dev/null || { echo "Missing requ
 if [[ -n "$ARCHIVE_URL" || -n "$EXPECTED" ]]; then
     [[ -n "$ARCHIVE_URL" && "$EXPECTED" =~ ^[a-fA-F0-9]{64}$ ]] || { echo 'Override requires URL and 64-digit SHA256.' >&2; exit 2; }
 else
-    ARCHIVE_URL="https://github.com/$REPO/releases/download/$VERSION/dmc5-ref-hdr-fsr4-$VERSION.zip"
-    EXPECTED=$SHA256
+    : # Resolve the latest release only after game/path validation, never on uninstall.
 fi
 # A curl pipe may still have a controlling terminal for the component menu.
 INTERACTIVE=0
 [[ -t 1 && -r /dev/tty && "$NONINTERACTIVE" == 0 ]] && INTERACTIVE=1
-export GAME_DIR ARCHIVE_URL EXPECTED ACTION DRY FULL MOVE INTERACTIVE
+export GAME_DIR ARCHIVE_URL EXPECTED ACTION DRY FULL MOVE INTERACTIVE VERSION REPO
 python3 -I - "${OPTIONAL_ARGS[@]}" <<'PY'
 import datetime, hashlib, json, os, pathlib, re, shlex, shutil, stat, subprocess, sys, tempfile, zipfile
 P = pathlib.Path
@@ -153,6 +152,17 @@ try:
         else:
             with tempfile.TemporaryDirectory(prefix='dmc5-ref-download-') as temp:
                 temp = P(temp); archive = temp/'release.zip'; payload = temp/'payload'; payload.mkdir()
+                if not os.environ['ARCHIVE_URL']:
+                    checksums = subprocess.check_output(['curl','--fail','--location','--silent','--show-error',
+                        '--retry','3','--proto','=https','--proto-redir','=https',
+                        'https://github.com/'+os.environ['REPO']+'/releases/latest/download/SHA256SUMS'],text=True)
+                    rows = re.findall(r'(?m)^([a-fA-F0-9]{64})  (dmc5-ref-hdr-fsr4-(v[0-9]+\.[0-9]+\.[0-9]+)\.zip)$',checksums)
+                    if len(rows)!=1: raise RuntimeError('Latest release checksum manifest is invalid or ambiguous.')
+                    expected,filename,version=rows[0]
+                    os.environ['ARCHIVE_URL']='https://github.com/'+os.environ['REPO']+'/releases/download/'+version+'/'+filename
+                    os.environ['EXPECTED']=expected;os.environ['VERSION']=version
+                    print('Latest release:',version)
+
                 subprocess.run(['curl', '--fail', '--location', '--silent', '--show-error', '--retry', '3',
                                 '--proto', '=https,http,file', '--proto-redir', '=https,http',
                                 os.environ['ARCHIVE_URL'], '-o', str(archive)], check=True)
@@ -231,7 +241,7 @@ try:
                             if src is None: dest.unlink()
                             else:
                                 dest.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(src, dest)
-                        (backup/'complete').write_text('v1.0.0\n')
+                        (backup/'complete').write_text(os.environ['VERSION']+'\n')
                     except BaseException:
                         restore(game, backup, records)
                         raise

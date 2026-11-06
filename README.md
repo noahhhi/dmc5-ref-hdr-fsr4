@@ -1,5 +1,17 @@
 # DMC5 REFramework · HDR + FSR4
 
+## v1.1.0 — FSR4 lens-flare stabilization
+
+The native VS patch aligns lens-flare occlusion queries with the **current** FSR4 jitter phase. The game's flare VS uses an unjittered VP while sampling depth rasterized with jitter; a solar occlusion tap at a sharp building edge could therefore change sharply between phases. The patch keeps FSR jitter and the lens flare, uses 16 ring samples when the original count is nonzero, and averages four linear-comparison depth taps at ±1 pixel. The earlier jitter-disabled projection-history correction is retained.
+
+- `LensFlareStabilizer_Enabled=true` in `re2_fw_config.txt` (default enabled); the independent checkbox is under **HDR Tone Curve** in REF.
+- Only the three exact known flare VS signatures are patched, with eight prebuilt phase variants each. No runtime shader compilation, scan modes, control JSON, or Lua override is used.
+- Unsupported/non-FSR4 rendering, jitter disabled, unknown phase, non-native depth/output dimensions, or custom jitter scales use the original flare PSO.
+- **Known issue:** slight residual flicker can remain. Denser occlusion sampling can make partially occluded flares dimmer. This is a mitigation, not a claim of complete temporal stability.
+- Installers resolve the latest release and verify its published SHA256SUMS before installing. Existing per-file backup/uninstall behavior is unchanged.
+- To disable only this feature, exit the game and set the option to `false`, or use the checkbox. Remove any old experimental `dmc5_lensflare_stability.lua` autorun; it is not part of this release.
+
+
 针对 **Devil May Cry 5 / Steam AppID 601150** 的 REFramework 定制版。纯 REF `dinput8.dll`，不需要 ReShade 或 OptiScaler。非 Capcom、AMD、NVIDIA 或 Intel 官方项目。
 
 > **已验证渲染平台：Steam Deck OLED、SteamOS、Proton 11、HDR 开启。Windows 未实测。** 安装脚本的假目录测试不等于 Windows 游戏兼容性验证。
@@ -84,7 +96,7 @@ c33a287f3048bf02311cae430b6a977500b94ca7b315cd7bff751e6b03e483e3
 
 ## 一键安装
 
-脚本固定下载 `v1.0.0` Release 资产，并校验脚本内固定 SHA256，解包后再校验全部文件。curl 管道是在执行远程脚本，请先审查脚本；更审慎的方式是先保存再执行。
+脚本默认解析最新正式 Release 的 SHA256SUMS，再下载其中指定版本的 ZIP 并核对 SHA256，解包后再校验全部文件。curl 管道是在执行远程脚本，请先审查脚本；更审慎的方式是先保存再执行。
 
 ### Linux / Steam Deck
 
@@ -272,10 +284,10 @@ python3 -I toolchain/compile-hdr-shaders.py
 本地打包（不上传）：将经核对的 DLL/INI 放入 `release/payload/`，确认 `release/binaries.json` 的固定哈希和来源，再运行：
 
 ```bash
-python3 -I release/package.py --version v1.0.0
+python3 -I release/package.py --version v1.1.0
 ```
 
-输出到 `release/dist/`；包内及包外 SHA256SUMS 自动生成，安装脚本的固定版本/hash 同步更新。ZIP 排序与时间固定，同输入可复现。DLL 与构建产物由 `.gitignore` 排除，未来通过 Release 分发，不放进 git 历史。
+输出到 `release/dist/`；包内及包外 SHA256SUMS 自动生成，安装脚本的发布版本/hash 元数据同步更新（默认下载仍解析最新正式 Release）。ZIP 排序与时间固定，同输入可复现。DLL 与构建产物由 `.gitignore` 排除，未来通过 Release 分发，不放进 git 历史。
 
 ## 已知限制
 
@@ -303,6 +315,6 @@ python3 -I release/package.py --version v1.0.0
 
 A custom REFramework build for Devil May Cry 5 (Steam 601150), providing DirectFSR4 **Native AA** before post-processing/UI, native PSO-based RenoDX HDR curves, optional gameplay motion blur, and jitter/mip/ring-slot fixes. No ReShade or OptiScaler is required. DLSS/XeSS legacy paths remain available when their user-supplied backend DLLs and PDPerfPlugin are present. DLSS uses the DLAA label; FSR/XeSS use Native AA. Existing configuration keys are unchanged.
 
-Verified rendering environment: Steam Deck OLED, SteamOS, Proton 11, HDR enabled. **Windows game compatibility is untested.** The installers back up overwritten files, preserve existing HDR INI files, verify pinned SHA256, support dry-run and latest-backup uninstall, and never edit Steam launch options. Downloading a script and executing it is a trust decision; inspect it first.
+Verified rendering environment: Steam Deck OLED, SteamOS, Proton 11, HDR enabled. **Windows game compatibility is untested.** The installers back up overwritten files, preserve existing HDR INI files, verify the latest release SHA256SUMS, support dry-run and latest-backup uninstall, and never edit Steam launch options. Downloading a script and executing it is a trust decision; inspect it first.
 
 The AMD driver component **amdxcffx64.dll is not redistributed**. Interactive installers select AMD by default (DLSS/XeSS remain unchecked), reuse a matching local file, or fetch only about 43 MiB from AMD after explicit EULA consent using the unmodified pinned FSR4Injector downloader. Unattended optional downloads require explicit component and acceptance flags. NVIDIA/Intel default to official GitHub DLLs; curated DLSS Swapper history is optional. All downloaded files join the same backup/rollback transaction. PDPerfPlugin is never downloaded. Windows only needs Python for the AMD fetch when no matching local file exists. SDK 2.3.0 loader/upscaler are distributed under AMD's binary redistribution terms; the unmodified FSR4Injector shim is LGPL-2.1-or-later with complete corresponding source included. Our changes are MIT; upstream and third-party licenses remain in force.

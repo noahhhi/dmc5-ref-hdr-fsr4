@@ -68,3 +68,5 @@ Final DLL passed no-input startup validation: DirectFSR4 4.1.2 created with HDR=
 all three HDR shader replacements succeeded, PrePost healthy at 4800 frames,
 recoveries=0. Windows game support remains untested.
 Repository: https://github.com/noahhhi/dmc5-ref-hdr-fsr4
+
+Lens flare stabilization (v1.1.0): LensFlareStabilizer_Enabled=true in re2_fw_config.txt, or REF > HDR Tone Curve > Enable Lens Flare Stabilizer. Independent of the HDR toggle. Keeps lens flare and FSR4 jitter; minor residual flicker may remain. Unsupported rendering falls back to original PSOs. Remove the old experimental dmc5_lensflare_stability.lua autorun if installed.

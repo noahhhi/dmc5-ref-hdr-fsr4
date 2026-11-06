@@ -2214,10 +2214,10 @@ index 0000000000000000000000000000000000000000..275310536648f5788ce671ceb35f2832
 +}
 diff --git a/src/mods/HDRPipeline.cpp b/src/mods/HDRPipeline.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b619ffffe
+index 0000000000000000000000000000000000000000..5db32664dbbd5dd85f0fcd23479fb4b8db4ac3cc
 --- /dev/null
 +++ b/src/mods/HDRPipeline.cpp
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,747 @@
 +#ifndef NOMINMAX
 +#define NOMINMAX
 +#endif
@@ -2225,6 +2225,7 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +#include "D3D12Interop.hpp"
 +#include "hdr/HDRShaders.hpp"
 +#include "hdr/HDRShaderPatch.hpp"
++#include "hdr/LensFlareShaderPatch.hpp"
 +#include <utility/FunctionHook.hpp>
 +#include <d3d12.h>
 +#include <tlhelp32.h>
@@ -2262,13 +2263,14 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +}
 +struct Pipeline {
 +    ComPtr<ID3D12PipelineState> original;
-+    std::array<ComPtr<ID3D12PipelineState>, 4> variants;
++    std::array<ComPtr<ID3D12PipelineState>, lensflare::variant_count> variants;
++    bool flare = false;
 +    int shader = -1;
 +    bool ready = false;
 +};
 +// Diagnostic entry sampling is compiled out of the native delivery build.
 +constexpr bool DiagnosticLogging = false;
-+enum Hook : size_t { GraphicsCreate, StreamCreate, ListCreate, ListCreate1, LibraryCreate, HookCount };
++enum Hook : size_t { GraphicsCreate, StreamCreate, ListCreate, ListCreate1, LibraryCreate, ComputeCreate, HookCount };
 +enum DiagnosticEntry : size_t { DiagGraphics, DiagStream, DiagLoadGraphics, DiagLoadStream,
 +    DiagCompute, DiagLoadCompute, DiagLibraryCreate, DiagnosticCount };
 +constexpr std::array<const char*, DiagnosticCount> diagnostic_names{
@@ -2286,13 +2288,18 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    // Four native list types, three methods each; identical addresses share one hook.
 +    std::array<ListHook, 12> list_hooks{};
 +    size_t list_hook_count{};
-+    std::array<std::unique_ptr<FunctionHook>, 2> library_hooks;
-+    std::array<void*, 2> library_targets{};
++    std::array<std::unique_ptr<FunctionHook>, 3> library_hooks;
++    std::array<void*, 3> library_targets{};
 +    std::array<std::atomic<uint64_t>, DiagnosticCount> entry_calls{}, dormant_calls{}, first_call_ms{}, ps_samples{};
 +    std::atomic<uint64_t> bootstrap_ms{0}, hooks_ready_ms{0};
 +    std::atomic<bool> active{false}, conflict{false}, configured{false}, library_active{false}, enabled{true};
 +    bool attempted = false, library_attempted = false;
 +    std::atomic<UINT> selected{0};
++    std::atomic<UINT> flare_selected{UINT_MAX};
++    std::array<std::atomic<uint64_t>,3> flare_binds{},flare_replaced{},flare_missing{};
++    std::atomic<uint64_t> flare_replacements{0};
++    std::atomic<bool> flare_enabled{true};
++    std::atomic<uint64_t> flare_invalid{0},flare_inactive{0};
 +    std::atomic<bool> module_checked{false};
 +    std::array<std::atomic<uint64_t>, 3> observed{}, variant_success{}, bind_missing{}, failures{};
 +    std::atomic<uint64_t> unclassified_binds{0}, libraries_uncovered{0}, libraries_bypassed{0}, unknown_streams{0};
@@ -2417,6 +2424,9 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    { std::unique_lock lock{state().maps_mutex}; inserted = state().pipelines.emplace(entry->original.Get(), entry).second; }
 +    if (!inserted) return;
 +    const auto shader = entry->shader;
++    if (entry->flare) {
++        return;
++    }
 +    if (entry->ready) {
 +        const auto count = shader == 0 ? 4u : 1u;
 +        if (state().variant_success[shader].fetch_add(count) == 0)
@@ -2429,6 +2439,19 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    if (!state().active || !pso) return pso;
 +    auto entry = known(pso);
 +    if (!entry) { if (count_bind) ++state().unclassified_binds; return pso; }
++    if (entry->flare) {
++        const auto phase = state().flare_selected.load(std::memory_order_relaxed);
++        ++state().flare_binds[entry->shader];
++        if (!state().flare_enabled || !entry->ready || phase >= lensflare::variant_count || !replacements_allowed(true)) return pso;
++        if(!entry->variants[phase]){++state().flare_missing[entry->shader];return pso;}
++        ++state().flare_replaced[entry->shader];
++        const auto count=state().flare_replacements.fetch_add(1,std::memory_order_relaxed)+1;
++        // Two bounded acceptance milestones, not a timer or per-frame log.
++        if(count==1 || count==1024)
++            spdlog::info("[LensFlareStabilizer] replaced={} invalid={} missing={}",count,
++                state().flare_invalid.load(),state().flare_missing[0].load()+state().flare_missing[1].load()+state().flare_missing[2].load());
++        return entry->variants[phase].Get();
++    }
 +    const bool allowed = replacements_allowed(true);
 +    if (!entry->ready) { if (count_bind) ++state().bind_missing[entry->shader]; return pso; }
 +    if (!allowed || !state().enabled) return pso;
@@ -2437,9 +2460,25 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +}
 +HRESULT STDMETHODCALLTYPE create_graphics(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) {
 +    diagnostic_entry(DiagGraphics, d);
-+    if (desc) diagnostic_ps(DiagGraphics, desc->PS);
++    if (desc) { diagnostic_ps(DiagGraphics, desc->PS); }
 +    auto fn = original<decltype(create_graphics)>(GraphicsCreate);
 +    if (!state().active || !desc || !out) return fn(d, desc, iid, out);
++    const int flare = lensflare::target(static_cast<const uint8_t*>(desc->VS.pShaderBytecode), desc->VS.BytecodeLength);
++    if (flare >= 0) {
++        const auto hr = fn(d, desc, iid, out);
++        if (FAILED(hr) || !*out) return hr;
++        auto entry = std::make_shared<Pipeline>(); entry->flare = true; entry->shader = flare;
++        if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&entry->original))) || known(entry->original.Get())) return hr;
++        auto copy = *desc; copy.CachedPSO = {}; entry->ready = true;
++        for (UINT i=0;i<lensflare::variant_count;++i) {
++            auto bytes = lensflare::patch(static_cast<const uint8_t*>(desc->VS.pShaderBytecode), desc->VS.BytecodeLength, i);
++            if (bytes.empty()) { spdlog::warn("[LensFlareStabilizer] patch failed VS={} variant={}",flare,i); continue; }
++            copy.VS = {bytes.data(),bytes.size()};
++            const auto result=fn(d,&copy,IID_PPV_ARGS(&entry->variants[i]));
++            if (FAILED(result)) { entry->variants[i].Reset();spdlog::warn("[LensFlareStabilizer] create failed VS={} variant={} hr={:08X}",flare,i,uint32_t(result)); }
++        }
++        remember(entry); return hr;
++    }
 +    const int shader = target(desc->PS);
 +    if (shader < 0) return fn(d, desc, iid, out);
 +    ++state().observed[shader];
@@ -2464,7 +2503,7 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +// Stream elements have pointer alignment INCLUDING trailing padding. memcpy
 +// avoids unaligned access/type punning. The parser never guesses unknown layouts;
 +// unknown and compute API calls pass through byte-for-byte with no modification.
-+struct StreamFields { size_t root = SIZE_MAX, ps = SIZE_MAX, cache = SIZE_MAX; bool compute = false, empty_compute = false; };
++struct StreamFields { size_t root = SIZE_MAX, ps = SIZE_MAX, cs = SIZE_MAX, vs = SIZE_MAX, cache = SIZE_MAX; bool compute = false, empty_compute = false; };
 +template<class T> constexpr size_t payload_offset() { return (sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) + alignof(T)-1) & ~(alignof(T)-1); }
 +template<class T> struct alignas(void*) StreamLayout { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; T payload; };
 +template<class T> constexpr size_t element_size() { return (payload_offset<T>() + sizeof(T) + sizeof(void*)-1) & ~(sizeof(void*)-1); }
@@ -2503,6 +2542,8 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +        if (len > desc.SizeInBytes - at) return false;
 +        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) f.root = at + offset;
 +        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) f.ps = at + offset;
++        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) f.vs = at + offset;
++        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) f.cs = at + offset;
 +        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) f.cache = at + offset;
 +        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) {
 +            D3D12_SHADER_BYTECODE cs{}; std::memcpy(&cs, bytes + at + offset, sizeof(cs));
@@ -2535,6 +2576,28 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    const bool parsed = parse_stream(*desc, fields);
 +    if (fields.compute) return fn(d, desc, iid, out);
 +    if (!parsed) { ++state().unknown_streams; return fn(d, desc, iid, out); }
++    if (fields.vs != SIZE_MAX) {
++        D3D12_SHADER_BYTECODE vs{};
++        std::memcpy(&vs,static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream)+fields.vs,sizeof(vs));
++        const int flare=lensflare::target(static_cast<const uint8_t*>(vs.pShaderBytecode),vs.BytecodeLength);
++        if (flare>=0) {
++            const auto hr=fn(d,desc,iid,out); if(FAILED(hr)||!*out)return hr;
++            auto entry=std::make_shared<Pipeline>();entry->flare=true;entry->shader=flare;
++            if(FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&entry->original)))||known(entry->original.Get()))return hr;
++            std::vector<uint64_t> storage(desc->SizeInBytes/8);std::memcpy(storage.data(),desc->pPipelineStateSubobjectStream,desc->SizeInBytes);
++            auto* data=reinterpret_cast<uint8_t*>(storage.data());
++            if(fields.cache!=SIZE_MAX){D3D12_CACHED_PIPELINE_STATE empty{};std::memcpy(data+fields.cache,&empty,sizeof(empty));}
++            D3D12_PIPELINE_STATE_STREAM_DESC copy{desc->SizeInBytes,storage.data()};entry->ready=true;
++            for(UINT i=0;i<lensflare::variant_count;++i){
++                auto bytes=lensflare::patch(static_cast<const uint8_t*>(vs.pShaderBytecode),vs.BytecodeLength,i);
++                if(bytes.empty()){spdlog::warn("[LensFlareStabilizer] stream patch failed VS={} variant={}",flare,i);continue;}
++                D3D12_SHADER_BYTECODE replacement_vs{bytes.data(),bytes.size()};std::memcpy(data+fields.vs,&replacement_vs,sizeof(replacement_vs));
++                const auto result=fn(d,&copy,IID_PPV_ARGS(&entry->variants[i]));
++                if(FAILED(result)){entry->variants[i].Reset();spdlog::warn("[LensFlareStabilizer] stream create failed VS={} variant={} hr={:08X}",flare,i,uint32_t(result));}
++            }
++            remember(entry);return hr;
++        }
++    }
 +    if (fields.ps == SIZE_MAX) return fn(d, desc, iid, out);
 +    D3D12_SHADER_BYTECODE code{};
 +    std::memcpy(&code, static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream) + fields.ps, sizeof(code));
@@ -2581,9 +2644,16 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +HRESULT STDMETHODCALLTYPE load_graphics(ID3D12PipelineLibrary* library, LPCWSTR name,
 +    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) {
 +    diagnostic_entry(DiagLoadGraphics, library);
-+    if (desc) diagnostic_ps(DiagLoadGraphics, desc->PS);
++    if (desc) { diagnostic_ps(DiagLoadGraphics, desc->PS); }
 +    auto fn = library_original<decltype(load_graphics)>(0);
 +    if (!state().active || !state().library_active || !desc || !out) return fn(library, name, desc, iid, out);
++    if (lensflare::target(static_cast<const uint8_t*>(desc->VS.pShaderBytecode),desc->VS.BytecodeLength)>=0) {
++        ComPtr<ID3D12Device> device;
++        if(SUCCEEDED(library->GetDevice(IID_PPV_ARGS(&device)))) {
++            device=d3d12_interop::native(device.Get());
++            if((*reinterpret_cast<void***>(device.Get()))[10]==state().targets[GraphicsCreate])return create_graphics(device.Get(),desc,iid,out);
++        }
++    }
 +    const int shader = target(desc->PS);
 +    if (shader < 0) return fn(library, name, desc, iid, out);
 +    bool tried = false;
@@ -2610,6 +2680,19 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    diagnostic_stream(DiagLoadStream, desc);
 +    auto fn = library_original<decltype(load_stream)>(1);
 +    if (!state().active || !state().library_active || !out) return fn(library, name, desc, iid, out);
++    if(desc) {
++        StreamFields fields;
++        if(parse_stream(*desc,fields)&&fields.vs!=SIZE_MAX&&!fields.compute) {
++            D3D12_SHADER_BYTECODE vs{};std::memcpy(&vs,static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream)+fields.vs,sizeof(vs));
++            if(lensflare::target(static_cast<const uint8_t*>(vs.pShaderBytecode),vs.BytecodeLength)>=0) {
++                ComPtr<ID3D12Device2> device;
++                if(SUCCEEDED(library->GetDevice(IID_PPV_ARGS(&device)))) {
++                    device=d3d12_interop::native(device.Get());
++                    if((*reinterpret_cast<void***>(device.Get()))[47]==state().targets[StreamCreate])return create_stream(device.Get(),desc,iid,out);
++                }
++            }
++        }
++    }
 +    const int shader = stream_target(desc);
 +    if (shader < 0) return fn(library, name, desc, iid, out);
 +    bool tried = false;
@@ -2630,19 +2713,26 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    remember_missing(hr, shader, out);
 +    return hr;
 +}
++HRESULT STDMETHODCALLTYPE create_compute(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) {
++    return original<decltype(create_compute)>(ComputeCreate)(d, desc, iid, out);
++}
++HRESULT STDMETHODCALLTYPE load_compute(ID3D12PipelineLibrary* library, LPCWSTR name,
++    const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) {
++    return library_original<decltype(load_compute)>(2)(library, name, desc, iid, out);
++}
 +bool install_library(IUnknown* object) {
 +    auto& s = state();
 +    ComPtr<ID3D12PipelineLibrary1> library;
 +    if (!object || FAILED(object->QueryInterface(IID_PPV_ARGS(&library)))) return false;
 +    library = d3d12_interop::native(library.Get());
 +    auto table = *reinterpret_cast<void***>(library.Get());
-+    const std::array<void*, 2> targets{table[9], table[13]};
++    const std::array<void*, 3> targets{table[9], table[13], table[10]};
 +    std::lock_guard lock{s.library_mutex};
 +    if (s.library_attempted) return s.library_active && targets == s.library_targets;
 +    s.library_attempted = true; s.library_targets = targets;
 +    for (size_t i = 0; i < targets.size(); ++i)
 +        if (!targets[i] || std::find(targets.begin(), targets.begin() + i, targets[i]) != targets.begin() + i) return false;
-+    const std::array<void*, 2> callbacks{reinterpret_cast<void*>(load_graphics), reinterpret_cast<void*>(load_stream)};
++    const std::array<void*, 3> callbacks{reinterpret_cast<void*>(load_graphics), reinterpret_cast<void*>(load_stream), reinterpret_cast<void*>(load_compute)};
 +    for (size_t i = 0; i < targets.size(); ++i) {
 +        s.library_hooks[i] = std::make_unique<FunctionHook>(targets[i], callbacks[i]);
 +        if (!s.library_hooks[i]->create()) return false; // Installed hooks remain dormant/pass-through.
@@ -2726,6 +2816,23 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +}
 +} // namespace
 +
++void lensflare_enable(bool enabled) {
++    state().flare_enabled.store(enabled,std::memory_order_relaxed);
++    if(!enabled) state().flare_selected.store(UINT_MAX,std::memory_order_relaxed);
++}
++void lensflare_jitter(float x,float y,bool active) {
++    auto& s=state();
++    const int phase=active?lensflare::match(x,y):-1;
++    if(!active) ++s.flare_inactive; else if(phase<0) ++s.flare_invalid;
++    s.flare_selected.store(active && s.flare_enabled && phase>=0 ? UINT(phase) : UINT_MAX,std::memory_order_relaxed);
++}
++std::string lensflare_status() {
++    auto& s=state();
++    return "enabled="+std::string(s.flare_enabled?"true":"false")+
++        "; replaced="+std::to_string(s.flare_replacements.load())+
++        "; invalid="+std::to_string(s.flare_invalid.load())+
++        "; missing="+triple(s.flare_missing)+"; inactive="+std::to_string(s.flare_inactive.load());
++}
 +void configure(const Presets& presets, int selected) {
 +    auto& s = state();
 +    std::lock_guard lock{s.startup_mutex};
@@ -2798,9 +2905,9 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +    std::array<ComPtr<ID3D12GraphicsCommandList>, 4> lists;
 +    auto dt = *reinterpret_cast<void***>(device.Get());
 +    auto d4t = *reinterpret_cast<void***>(device4.Get());
-+    const std::array<void*, HookCount> targets{dt[10], d4t[47], dt[12], d4t[51], d4t[44]};
++    const std::array<void*, HookCount> targets{dt[10], d4t[47], dt[12], d4t[51], d4t[44], dt[11]};
 +    const std::array<void*, HookCount> callbacks{reinterpret_cast<void*>(create_graphics), reinterpret_cast<void*>(create_stream),
-+        reinterpret_cast<void*>(create_list), reinterpret_cast<void*>(create_list1), reinterpret_cast<void*>(create_library)};
++        reinterpret_cast<void*>(create_list), reinterpret_cast<void*>(create_list1), reinterpret_cast<void*>(create_library), reinterpret_cast<void*>(create_compute)};
 +    for (size_t i = 0; i < HookCount; ++i) {
 +        if (!targets[i] || std::find(targets.begin(), targets.begin() + i, targets[i]) != targets.begin() + i) {
 +            message("disabled: null/aliased hook address", true); return;
@@ -2860,10 +2967,10 @@ index 0000000000000000000000000000000000000000..c48ff0651c305950ade01cdc59307e3b
 +} // namespace hdr_curve
 diff --git a/src/mods/HDRPipeline.hpp b/src/mods/HDRPipeline.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1037bfa7301d31711fceabbe91303988629c5ab
+index 0000000000000000000000000000000000000000..0dfb92278d047e1ae6189dfbcb0aa5ee0867fc45
 --- /dev/null
 +++ b/src/mods/HDRPipeline.hpp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,24 @@
 +#pragma once
 +#include <array>
 +#include <cstdint>
@@ -2878,6 +2985,9 @@ index 0000000000000000000000000000000000000000..a1037bfa7301d31711fceabbe9130398
 +void select(int selected);
 +// Toggle bind-time replacement only; variants stay prepared for re-enabling.
 +void enable(bool enabled);
++void lensflare_enable(bool enabled);
++void lensflare_jitter(float x, float y, bool active);
++std::string lensflare_status();
 +// Shares the early native device probe with DirectMipBias; never creates a device.
 +// Must precede game pipeline/library creation. Hooks/target PSOs live to process exit.
 +void bootstrap(ID3D12Device* device);
@@ -2887,10 +2997,10 @@ index 0000000000000000000000000000000000000000..a1037bfa7301d31711fceabbe9130398
 +}
 diff --git a/src/mods/HDRToneCurve.cpp b/src/mods/HDRToneCurve.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..83074f9e485b9963ea2ec745990ed41dc87f13aa
+index 0000000000000000000000000000000000000000..0ae21edaea9ae694facb7bc792949826a1c20ba6
 --- /dev/null
 +++ b/src/mods/HDRToneCurve.cpp
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,98 @@
 +#include "HDRToneCurve.hpp"
 +#include "HDRPipeline.hpp"
 +#include "hdr/HDRCurveState.hpp"
@@ -2905,6 +3015,7 @@ index 0000000000000000000000000000000000000000..83074f9e485b9963ea2ec745990ed41d
 +hdr_curve::settings::Presets presets;
 +int selected = 2;
 +bool enabled = true;
++bool lensflare_enabled = true;
 +bool dmc5 = false;
 +std::filesystem::path curve_path;
 +int selection(const utility::Config& config) {
@@ -2928,6 +3039,9 @@ index 0000000000000000000000000000000000000000..83074f9e485b9963ea2ec745990ed41d
 +        selected = selection(config);
 +        enabled = config.get("HDRCurve_Enabled").value_or("true") != "false";
 +        enable(enabled);
++        lensflare_enabled = config.get("LensFlareStabilizer_Enabled").value_or("true") != "false";
++        lensflare_enable(lensflare_enabled);
++        spdlog::info("[LensFlareStabilizer] enabled={}; current jitter, 16 samples, four-tap PCF; 8 phases per target VS",lensflare_enabled);
 +        std::array<std::array<uint32_t, 36>, 4> data;
 +        for (int i = 0; i < 4; ++i) data[i] = settings::Pack(presets.states[i]);
 +        configure(data, selected);
@@ -2944,6 +3058,8 @@ index 0000000000000000000000000000000000000000..83074f9e485b9963ea2ec745990ed41d
 +    selected = selection(cfg);
 +    enabled = cfg.get("HDRCurve_Enabled").value_or("true") != "false";
 +    hdr_curve::enable(enabled);
++    lensflare_enabled = cfg.get("LensFlareStabilizer_Enabled").value_or("true") != "false";
++    hdr_curve::lensflare_enable(lensflare_enabled);
 +    hdr_curve::select(selected);
 +}
 +void HDRToneCurve::on_config_save(utility::Config& cfg) {
@@ -2951,6 +3067,7 @@ index 0000000000000000000000000000000000000000..83074f9e485b9963ea2ec745990ed41d
 +    std::scoped_lock lock(settings_mutex);
 +    cfg.set("HDRCurve_Preset", hdr_curve::settings::Names[selected]);
 +    cfg.set("HDRCurve_Enabled", enabled ? "true" : "false");
++    cfg.set("LensFlareStabilizer_Enabled", lensflare_enabled ? "true" : "false");
 +}
 +void HDRToneCurve::on_draw_ui() {
 +    if (!dmc5 || !ImGui::CollapsingHeader("HDR Tone Curve")) return;
@@ -2959,6 +3076,12 @@ index 0000000000000000000000000000000000000000..83074f9e485b9963ea2ec745990ed41d
 +        hdr_curve::enable(enabled);
 +        g_framework->request_save_config();
 +    }
++    if (ImGui::Checkbox("Enable Lens Flare Stabilizer (FSR4 Native AA)", &lensflare_enabled)) {
++        hdr_curve::lensflare_enable(lensflare_enabled);
++        g_framework->request_save_config();
++    }
++    ImGui::TextWrapped("%s", hdr_curve::lensflare_status().c_str());
++    ImGui::TextWrapped("Lens flare is retained. Residual slight flicker can remain; disabled or incompatible rendering uses original flare PSOs. Independent of HDR Tone Curve.");
 +    const auto diagnostics = hdr_curve::status();
 +    ImGui::TextWrapped("%s", diagnostics.c_str());
 +    static auto last_log = std::chrono::steady_clock::time_point{};
@@ -4051,10 +4174,12 @@ index 0000000000000000000000000000000000000000..e93ef44f9ecd29886a52812823a97061
 +            frame,m_prepost_last_dispatch.load(),last,m_prepost_recoveries,m_prepost_retired.size(),m_prepost_status);
 +}
 diff --git a/src/mods/TemporalUpscaler.cpp b/src/mods/TemporalUpscaler.cpp
-index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c56514573e 100644
+index c7c501ffac250cb1f9ee52b3284f0b532723911b..183a6ac6e1676621d78139a08010a1f523db095c 100644
 --- a/src/mods/TemporalUpscaler.cpp
 +++ b/src/mods/TemporalUpscaler.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,9 @@
++#include "HDRPipeline.hpp"
++#include "hdr/LensFlareShaderPatch.hpp"
  #include <d3d11.h>
  #include <d3d12.h>
  #include <wrl.h>
@@ -4062,7 +4187,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
  #include <utility/Module.hpp>
  #include <utility/Scan.hpp>
-@@ -49,6 +50,11 @@
+@@ -49,6 +52,11 @@
  #include "TemporalUpscaler.hpp"
  
  #include "VR.hpp"
@@ -4074,7 +4199,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
  std::shared_ptr<TemporalUpscaler>& TemporalUpscaler::get() {
      static std::shared_ptr instance = std::make_shared<TemporalUpscaler>();
-@@ -56,13 +62,46 @@ std::shared_ptr<TemporalUpscaler>& TemporalUpscaler::get() {
+@@ -56,13 +64,46 @@ std::shared_ptr<TemporalUpscaler>& TemporalUpscaler::get() {
  }
  
  std::optional<std::string> TemporalUpscaler::on_initialize() {
@@ -4123,7 +4248,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
              const auto is_available = IsUpscaleMethodAvailable(i);
              const auto upscale_name = GetUpscaleMethodName(i);
  
-@@ -83,11 +122,12 @@ std::optional<std::string> TemporalUpscaler::on_initialize() {
+@@ -83,11 +124,12 @@ std::optional<std::string> TemporalUpscaler::on_initialize() {
              spdlog::info("[TemporalUpscaler] No upscale methods are available, TemporalUpscaler will not work");
              m_backend_loaded = false;
          } else {
@@ -4137,7 +4262,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  }
  
  void TemporalUpscaler::on_config_load(const utility::Config& cfg) {
-@@ -110,6 +150,76 @@ void TemporalUpscaler::on_config_save(utility::Config& cfg) {
+@@ -110,6 +152,76 @@ void TemporalUpscaler::on_config_save(utility::Config& cfg) {
      }
  }
  
@@ -4214,7 +4339,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  void TemporalUpscaler::on_draw_ui() {
      if (!ImGui::CollapsingHeader(this->get_name().data())) {
          return;
-@@ -120,24 +230,76 @@ void TemporalUpscaler::on_draw_ui() {
+@@ -120,24 +232,76 @@ void TemporalUpscaler::on_draw_ui() {
      ImGui::TextWrapped("Supported: RE2/RE3/RE7 (RT latest, not beta builds), RE4, RE8, SF6, DMC5 (partial)");
      return;
  #else
@@ -4302,7 +4427,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
      //if (ImGui::Checkbox("Sharpness", &m_sharpness)) {
      if (m_sharpness->draw("Sharpness")) {
-@@ -147,6 +309,16 @@ void TemporalUpscaler::on_draw_ui() {
+@@ -147,6 +311,16 @@ void TemporalUpscaler::on_draw_ui() {
  
      //ImGui::DragFloat("Sharpness Amount", &m_sharpness_amount, 0.01f, 0.0f, 5.0f);
      m_sharpness_amount->draw("Sharpness Amount");
@@ -4319,7 +4444,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
      const auto w = (float)get_render_width();
      const auto h = (float)get_render_height();
-@@ -157,8 +329,9 @@ void TemporalUpscaler::on_draw_ui() {
+@@ -157,8 +331,9 @@ void TemporalUpscaler::on_draw_ui() {
          imgui_combo_names.push_back(m.c_str());
      }
      
@@ -4331,7 +4456,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
              m_available_upscale_type = 0;
              m_upscale_type = (PDUpscaleType)m_available_upscale_methods[m_available_upscale_method_names[0]];
          } else {
-@@ -176,18 +349,21 @@ void TemporalUpscaler::on_draw_ui() {
+@@ -176,18 +351,21 @@ void TemporalUpscaler::on_draw_ui() {
          init_upscale_features();
      }*/
  
@@ -4355,7 +4480,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
          ImGui::SliderInt("Displayed Scene", &m_displayed_scene, 0, 1);
          ImGui::DragFloat("Jitter Scale X", &m_jitter_scale[0], 0.01f, -5.0f, 5.0f);
-@@ -196,8 +372,8 @@ void TemporalUpscaler::on_draw_ui() {
+@@ -196,8 +374,8 @@ void TemporalUpscaler::on_draw_ui() {
          if (ImGui::DragFloat("MotionScale X", &m_motion_scale[0], 0.01f, -w, w) ||
              ImGui::DragFloat("MotionScale Y", &m_motion_scale[1], 0.01f, -h, h)) 
          {
@@ -4366,7 +4491,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
              if (VR::get()->is_hmd_active()) {
                  SetMotionScaleX(get_evaluate_id(1), (float)m_motion_scale[0]);
-@@ -205,7 +381,7 @@ void TemporalUpscaler::on_draw_ui() {
+@@ -205,7 +383,7 @@ void TemporalUpscaler::on_draw_ui() {
              }
          }
  
@@ -4375,7 +4500,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
          ImGui::TreePop();
      }
-@@ -323,9 +499,132 @@ void TemporalUpscaler::create_dmc5_velocity_conversion() {
+@@ -323,9 +501,132 @@ void TemporalUpscaler::create_dmc5_velocity_conversion() {
      );
  }
  
@@ -4508,7 +4633,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (!m_backend_loaded) {
          return;
      }
-@@ -338,12 +637,31 @@ void TemporalUpscaler::on_early_present() {
+@@ -338,12 +639,31 @@ void TemporalUpscaler::on_early_present() {
          }
      }
  
@@ -4540,7 +4665,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (!ready() || !m_upscale) {
          return;
      }
-@@ -375,6 +693,16 @@ void TemporalUpscaler::on_early_present() {
+@@ -375,6 +695,16 @@ void TemporalUpscaler::on_early_present() {
  
          auto& copier = m_copiers[swapchain->GetCurrentBackBufferIndex() % m_copiers.size()];
          copier.wait(INFINITE);
@@ -4557,7 +4682,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
          if (vr_enabled && is_vr_multipass) {
              for (auto& state : m_eye_states) {
-@@ -467,6 +795,7 @@ void TemporalUpscaler::on_early_present() {
+@@ -467,6 +797,7 @@ void TemporalUpscaler::on_early_present() {
                  params.verticalFOV = m_fov;
  
                  EvaluateUpscaler(&params);
@@ -4565,7 +4690,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
              }
          } else {
              for (auto i = 0; i < m_eye_states.size(); ++i) {
-@@ -534,11 +863,73 @@ void TemporalUpscaler::on_early_present() {
+@@ -534,11 +865,73 @@ void TemporalUpscaler::on_early_present() {
                  const auto evaluate_id = get_evaluate_id(index);
                  const auto evaluate_index = evaluate_id - 1;
  
@@ -4640,7 +4765,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
                  params.motionVector = sdk::GameIdentity::get().tdb_ver() <= 67 ? state.motion_vectors_dmc5.texture.Get() : state.motion_vectors.Get();
                  params.depth = state.depth.Get();
                  params.mask = nullptr;
-@@ -560,18 +951,34 @@ void TemporalUpscaler::on_early_present() {
+@@ -560,18 +953,34 @@ void TemporalUpscaler::on_early_present() {
                  }
  
                  EvaluateUpscaler(&params);
@@ -4675,7 +4800,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
          static bool once = true;
  
          if (once) {
-@@ -604,6 +1011,11 @@ bool TemporalUpscaler::on_first_frame() {
+@@ -604,6 +1013,11 @@ bool TemporalUpscaler::on_first_frame() {
      m_first_frame_finished = true;
      m_is_d3d12 = g_framework->is_dx12();
  
@@ -4687,7 +4812,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      InitLogDelegate([](char* msg, int size) {
          spdlog::info("[TemporalUpscaler] {}", msg);
      });
-@@ -616,9 +1028,12 @@ bool TemporalUpscaler::on_first_frame() {
+@@ -616,9 +1030,12 @@ bool TemporalUpscaler::on_first_frame() {
          SetupDirectX(hook->get_device(), PDGraphicsAPI::D3D11);
      }
  
@@ -4701,7 +4826,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
      m_initialized = true;
  
-@@ -626,7 +1041,30 @@ bool TemporalUpscaler::on_first_frame() {
+@@ -626,7 +1043,30 @@ bool TemporalUpscaler::on_first_frame() {
  }
  
  bool TemporalUpscaler::init_upscale_features() {
@@ -4732,7 +4857,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
      uint32_t out_w = 0;
      uint32_t out_h = 0;
-@@ -685,6 +1123,29 @@ bool TemporalUpscaler::init_upscale_features() {
+@@ -685,6 +1125,29 @@ bool TemporalUpscaler::init_upscale_features() {
          out_format = bb_desc.Format;
      }
  
@@ -4762,7 +4887,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      // Left eye.
      InitParams params{};
      params.id = get_evaluate_id(0);
-@@ -693,13 +1154,18 @@ bool TemporalUpscaler::init_upscale_features() {
+@@ -693,13 +1156,18 @@ bool TemporalUpscaler::init_upscale_features() {
      params.displaySizeX = out_w;
      params.displaySizeY = out_h;
      params.format = out_format;
@@ -4783,7 +4908,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
      // Right eye.
      if (VR::get()->is_hmd_active()) {
-@@ -728,6 +1194,24 @@ bool TemporalUpscaler::init_upscale_features() {
+@@ -728,6 +1196,24 @@ bool TemporalUpscaler::init_upscale_features() {
  }
  
  void TemporalUpscaler::release_upscale_features() {
@@ -4808,7 +4933,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (m_upscaled_textures[0] == nullptr && m_upscaled_textures[1] == nullptr) {
          return;
      }
-@@ -737,7 +1221,8 @@ void TemporalUpscaler::release_upscale_features() {
+@@ -737,7 +1223,8 @@ void TemporalUpscaler::release_upscale_features() {
      }
  
      if (m_upscaled_textures[0] != nullptr) {
@@ -4818,7 +4943,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
          m_upscaled_textures[0] = nullptr;
      }
  
-@@ -776,11 +1261,23 @@ void TemporalUpscaler::on_post_present() {
+@@ -776,11 +1263,23 @@ void TemporalUpscaler::on_post_present() {
  }
  
  void TemporalUpscaler::on_device_reset() {
@@ -4842,18 +4967,20 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (!ready() && (!m_rendering || !m_set_view)) {
          m_set_view = false;
          return;
-@@ -893,6 +1390,10 @@ void TemporalUpscaler::on_camera_get_projection_matrix(REManagedObject* camera,
+@@ -893,7 +1392,12 @@ void TemporalUpscaler::on_camera_get_projection_matrix(REManagedObject* camera,
  }
  
  void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer, void* render_context) {
 +    std::scoped_lock lock{m_hud_mutex};
 +    // A native-spatial diagnostic must also leave the engine's temporal
 +    // projection history untouched, not merely use zero FSR jitter.
-+    if (prepost_mode() && m_native_scale_probe->value() > 0) return;
++    if (prepost_mode() && m_native_scale_probe->value() > 0) { hdr_curve::lensflare_jitter(0,0,false); return; }
      if (!ready()) {
++        hdr_curve::lensflare_jitter(0,0,false);
          return;
      }
-@@ -950,16 +1451,23 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
+ 
+@@ -950,16 +1454,24 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
      const auto evaluate_id = get_evaluate_id(vr_enabled ? vr_index : 0);
      const auto evaluate_index = evaluate_id - 1;
  
@@ -4863,9 +4990,10 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
 +    if (prepost_mode() && (!m_prepost_config_ok || !m_upscale || m_upscaled_textures[0] == nullptr)) {
 +        m_jitter_offsets[evaluate_index][0] = 0.0f;
 +        m_jitter_offsets[evaluate_index][1] = 0.0f;
++        hdr_curve::lensflare_jitter(0,0,false);
 +        return;
 +    }
-+    if (direct_mode() && !m_direct_context) return;
++    if (direct_mode() && !m_direct_context) { hdr_curve::lensflare_jitter(0,0,false); return; }
 +    const auto phase = direct_mode() ? m_direct_context->phase_count(get_render_width()) : GetJitterPhaseCount(evaluate_id);
 +    const auto w = prepost_mode() ? (float)get_render_width() : (float)GetRenderWidth(evaluate_id);
 +    const auto h = prepost_mode() ? (float)get_render_height() : (float)GetRenderHeight(evaluate_id);
@@ -4882,7 +5010,21 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
  
          m_jitter_offsets[evaluate_index][0] = -x;
          m_jitter_offsets[evaluate_index][1] = -y;
-@@ -996,12 +1504,692 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
+@@ -972,6 +1484,13 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
+         m_jitter_offsets[evaluate_index][1] = 0.0f;
+     }
+ 
++    const auto flare_depth=m_eye_states[evaluate_index].depth;
++    const auto flare_desc=flare_depth ? flare_depth->GetDesc() : D3D12_RESOURCE_DESC{};
++    const bool flare_grid=hdr_curve::lensflare::compatible(get_render_width(),get_render_height(),
++        UINT(flare_desc.Width),flare_desc.Height,m_backbuffer_size[0],m_backbuffer_size[1],m_jitter_scale[0],m_jitter_scale[1]);
++    hdr_curve::lensflare_jitter(m_jitter_offsets[evaluate_index][0],m_jitter_offsets[evaluate_index][1],
++        direct_mode() && prepost_mode() && prepost_dispatch_active() && m_jitter && phase==8 && !vr_enabled && flare_grid);
++
+     auto add_jitter = [&](int32_t i, sdk::renderer::SceneInfo* scene_info) {
+         if (scene_info == nullptr) {
+             return;
+@@ -996,12 +1515,692 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
      add_jitter(0, scene_info);
      add_jitter(1, depth_distortion_scene_info);
      add_jitter(2, filter_scene_info);
@@ -5577,7 +5719,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (!ready()) {
          return;
      }
-@@ -1039,6 +2227,9 @@ void TemporalUpscaler::on_overlay_layer_draw(sdk::renderer::layer::Overlay* laye
+@@ -1039,6 +2238,9 @@ void TemporalUpscaler::on_overlay_layer_draw(sdk::renderer::layer::Overlay* laye
  }
  
  void TemporalUpscaler::on_prepare_output_layer_draw(sdk::renderer::layer::PrepareOutput* layer, void* render_context) {
@@ -5587,7 +5729,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (!ready()) {
          return;
      }
-@@ -1050,6 +2241,10 @@ void TemporalUpscaler::on_prepare_output_layer_draw(sdk::renderer::layer::Prepar
+@@ -1050,6 +2252,10 @@ void TemporalUpscaler::on_prepare_output_layer_draw(sdk::renderer::layer::Prepar
          return;
      }
  
@@ -5598,7 +5740,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      const auto output_state = layer->get_output_state();
  
      if (output_state == nullptr) {
-@@ -1093,6 +2288,8 @@ bool TemporalUpscaler::on_pre_output_layer_update(sdk::renderer::layer::Output*
+@@ -1093,6 +2299,8 @@ bool TemporalUpscaler::on_pre_output_layer_update(sdk::renderer::layer::Output*
  void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, size_t hash) {
      if (hash == "BeginRendering"_fnv) {
          finish_release_resources();
@@ -5607,7 +5749,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      }
  
      if (!ready()) {
-@@ -1106,6 +2303,11 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
+@@ -1106,6 +2314,11 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
      if (hash == "EndRendering"_fnv) {
          fix_output_layer();
  
@@ -5619,7 +5761,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
          auto& vr = VR::get();
          const auto is_vr_multipass = vr->is_hmd_active() && vr->is_using_multipass();
          auto root_layer = sdk::renderer::get_root_layer();
-@@ -1236,39 +2438,53 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
+@@ -1236,39 +2449,53 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
          static auto render_config_t = sdk::find_type_definition("via.render.RenderConfig");
          static auto get_render_config_method = renderer_t->get_method("get_RenderConfig");
  
@@ -5696,7 +5838,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
              const auto image_quality_rate = get_image_quality_rate_method->call<float>(context, render_config);
  
              if (image_quality_rate != 1.0f) {
-@@ -1280,6 +2496,10 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
+@@ -1280,6 +2507,10 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
  }
  
  void TemporalUpscaler::on_application_entry(void* entry, const char* name, size_t hash) {
@@ -5707,7 +5849,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      if (!ready()) {
          return;
      }
-@@ -1452,21 +2672,27 @@ void TemporalUpscaler::update_extra_scene_layer() {
+@@ -1452,21 +2683,27 @@ void TemporalUpscaler::update_extra_scene_layer() {
  }
  
  uint32_t TemporalUpscaler::get_render_width() const {
@@ -5738,7 +5880,7 @@ index c7c501ffac250cb1f9ee52b3284f0b532723911b..cdef8652a1f5a366d5fdbd568939b9c5
      return GetRenderHeight(get_evaluate_id(0));
  }
  
-@@ -1507,8 +2733,8 @@ void TemporalUpscaler::update_motion_scale() {
+@@ -1507,8 +2744,8 @@ void TemporalUpscaler::update_motion_scale() {
      m_motion_scale[0] = (float)get_render_width() / 2.0f;
      m_motion_scale[1] = -1.0f * ((float)get_render_height() / 2.0f);
  
@@ -6482,6 +6624,105 @@ index 0000000000000000000000000000000000000000..66d2c1c3c3c80542e9fe4d023b4d8512
 +inline constexpr uint8_t convert[] = {68,88,66,67,134,79,238,151,227,178,167,184,141,45,16,137,213,20,225,5,1,0,0,0,72,5,0,0,3,0,0,0,44,0,0,0,132,0,0,0,184,0,0,0,73,83,71,78,80,0,0,0,2,0,0,0,8,0,0,0,56,0,0,0,0,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,68,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,3,3,0,0,83,86,95,80,111,115,105,116,105,111,110,0,84,69,88,67,79,79,82,68,0,171,171,171,79,83,71,78,44,0,0,0,1,0,0,0,8,0,0,0,32,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,83,86,95,84,97,114,103,101,116,0,171,171,83,72,69,88,136,4,0,0,80,0,0,0,34,1,0,0,106,8,0,1,89,0,0,4,70,142,32,0,0,0,0,0,1,0,0,0,90,0,0,3,0,96,16,0,0,0,0,0,88,24,0,4,0,112,16,0,0,0,0,0,85,85,0,0,98,16,0,3,50,16,16,0,1,0,0,0,101,0,0,3,242,32,16,0,0,0,0,0,104,0,0,2,3,0,0,0,72,0,0,141,194,0,0,128,67,85,21,0,114,0,16,0,0,0,0,0,70,16,16,0,1,0,0,0,70,126,16,0,0,0,0,0,0,96,16,0,0,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,18,0,16,0,1,0,0,0,2,64,0,0,139,157,32,63,201,151,168,62,11,105,49,61,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,34,0,16,0,1,0,0,0,2,64,0,0,225,130,141,61,0,103,107,63,1,41,58,60,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,66,0,16,0,1,0,0,0,2,64,0,0,87,71,134,60,82,64,180,61,187,69,101,63,0,0,0,0,70,2,16,0,0,0,0,0,52,0,0,10,114,0,16,0,0,0,0,0,70,2,16,0,1,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,56,0,0,8,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,6,128,32,0,0,0,0,0,0,0,0,0,47,0,0,5,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,56,0,0,11,50,0,16,0,1,0,0,0,2,64,0,0,123,20,238,62,23,183,209,56,0,0,0,0,0,0,0,0,38,138,32,0,0,0,0,0,0,0,0,0,47,0,0,5,130,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,0,0,0,8,210,0,16,0,1,0,0,0,246,15,16,128,65,0,0,0,0,0,0,0,6,9,16,0,0,0,0,0,52,0,0,10,210,0,16,0,1,0,0,0,6,14,16,0,1,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,47,0,0,6,18,0,16,0,2,0,0,0,42,128,32,0,0,0,0,0,0,0,0,0,0,0,0,8,130,0,16,0,0,0,0,0,58,0,16,128,65,0,0,0,0,0,0,0,10,0,16,0,2,0,0,0,14,0,0,8,114,0,16,0,2,0,0,0,134,3,16,128,65,0,0,0,1,0,0,0,246,15,16,0,0,0,0,0,56,0,0,10,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,59,170,184,63,59,170,184,63,59,170,184,63,0,0,0,0,25,0,0,5,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,0,0,0,11,114,0,16,0,2,0,0,0,70,2,16,128,65,0,0,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,10,210,0,16,0,1,0,0,0,246,15,16,0,0,0,0,0,6,9,16,0,2,0,0,0,6,14,16,128,65,0,0,0,1,0,0,0,0,0,0,7,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,134,3,16,0,1,0,0,0,25,0,0,5,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,14,0,0,8,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,6,128,32,0,0,0,0,0,0,0,0,0,56,0,0,7,114,0,16,0,0,0,0,0,86,5,16,0,1,0,0,0,70,2,16,0,0,0,0,0,47,0,0,5,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,56,0,0,10,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,0,32,35,62,0,32,35,62,0,32,35,62,0,0,0,0,25,0,0,5,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,50,0,0,15,114,0,16,0,1,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,0,208,150,65,0,208,150,65,0,208,150,65,0,0,0,0,2,64,0,0,0,0,86,63,0,0,86,63,0,0,86,63,0,0,0,0,50,0,0,15,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,0,128,149,65,0,128,149,65,0,128,149,65,0,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,14,0,0,7,114,0,16,0,0,0,0,0,70,2,16,0,1,0,0,0,70,2,16,0,0,0,0,0,47,0,0,5,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,56,0,0,10,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,0,176,157,66,0,176,157,66,0,176,157,66,0,0,0,0,25,0,0,5,114,32,16,0,0,0,0,0,70,2,16,0,0,0,0,0,54,0,0,5,130,32,16,0,0,0,0,0,1,64,0,0,0,0,128,63,62,0,0,1};
 +inline constexpr uint8_t sharpness[] = {68,88,66,67,139,38,138,1,245,240,24,126,202,203,125,189,67,24,218,59,1,0,0,0,104,1,0,0,3,0,0,0,44,0,0,0,132,0,0,0,184,0,0,0,73,83,71,78,80,0,0,0,2,0,0,0,8,0,0,0,56,0,0,0,0,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,68,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,3,3,0,0,83,86,95,80,111,115,105,116,105,111,110,0,84,69,88,67,79,79,82,68,0,171,171,171,79,83,71,78,44,0,0,0,1,0,0,0,8,0,0,0,32,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,83,86,95,84,97,114,103,101,116,0,171,171,83,72,69,88,168,0,0,0,80,0,0,0,42,0,0,0,106,8,0,1,90,0,0,3,0,96,16,0,0,0,0,0,88,24,0,4,0,112,16,0,0,0,0,0,85,85,0,0,98,16,0,3,50,16,16,0,1,0,0,0,101,0,0,3,242,32,16,0,0,0,0,0,104,0,0,2,1,0,0,0,72,0,0,141,194,0,0,128,67,85,21,0,114,0,16,0,0,0,0,0,70,16,16,0,1,0,0,0,70,126,16,0,0,0,0,0,0,96,16,0,0,0,0,0,1,64,0,0,0,0,0,0,54,0,0,5,114,32,16,0,0,0,0,0,70,2,16,0,0,0,0,0,54,0,0,5,130,32,16,0,0,0,0,0,1,64,0,0,0,0,0,0,62,0,0,1};
 +inline constexpr uint8_t tonemap_bypass[] = {68,88,66,67,118,100,175,119,64,202,232,173,230,61,54,171,125,165,253,167,1,0,0,0,88,173,0,0,3,0,0,0,44,0,0,0,160,0,0,0,212,0,0,0,73,83,71,78,108,0,0,0,3,0,0,0,8,0,0,0,80,0,0,0,0,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,15,3,0,0,92,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,15,15,0,0,99,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,2,0,0,0,1,1,0,0,83,86,95,80,111,115,105,116,105,111,110,0,75,101,114,97,114,101,0,69,120,112,111,115,117,114,101,0,79,83,71,78,44,0,0,0,1,0,0,0,8,0,0,0,32,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,83,86,95,84,97,114,103,101,116,0,171,171,83,72,69,88,124,172,0,0,81,0,0,0,31,43,0,0,106,8,0,1,89,0,0,7,70,142,48,0,0,0,0,0,0,0,0,0,0,0,0,0,24,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,1,0,0,0,2,0,0,0,2,0,0,0,1,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,2,0,0,0,3,0,0,0,3,0,0,0,1,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,3,0,0,0,4,0,0,0,4,0,0,0,4,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,4,0,0,0,5,0,0,0,5,0,0,0,2,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,5,0,0,0,6,0,0,0,6,0,0,0,5,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,6,0,0,0,7,0,0,0,7,0,0,0,3,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,7,0,0,0,8,0,0,0,8,0,0,0,2,0,0,0,0,0,0,0,89,0,0,7,70,142,48,0,8,0,0,0,9,0,0,0,9,0,0,0,1,0,0,0,0,0,0,0,90,0,0,6,70,110,48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,90,0,0,6,70,110,48,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,88,24,0,7,70,126,48,0,0,0,0,0,0,0,0,0,0,0,0,0,85,85,0,0,0,0,0,0,162,0,0,7,70,126,48,0,1,0,0,0,1,0,0,0,1,0,0,0,4,0,0,0,0,0,0,0,88,40,0,7,70,126,48,0,2,0,0,0,2,0,0,0,2,0,0,0,85,85,0,0,0,0,0,0,88,40,0,7,70,126,48,0,3,0,0,0,3,0,0,0,3,0,0,0,85,85,0,0,0,0,0,0,88,40,0,7,70,126,48,0,4,0,0,0,4,0,0,0,4,0,0,0,85,85,0,0,0,0,0,0,88,24,0,7,70,126,48,0,5,0,0,0,5,0,0,0,5,0,0,0,85,85,0,0,0,0,0,0,88,24,0,7,70,126,48,0,6,0,0,0,6,0,0,0,6,0,0,0,85,85,0,0,0,0,0,0,100,32,0,4,50,16,16,0,0,0,0,0,1,0,0,0,98,16,0,3,242,16,16,0,1,0,0,0,98,16,0,3,18,16,16,0,2,0,0,0,101,0,0,3,242,32,16,0,0,0,0,0,104,0,0,2,12,0,0,0,28,0,0,7,18,0,16,0,0,0,0,0,10,128,48,0,5,0,0,0,6,0,0,0,0,0,0,0,1,0,0,12,242,0,16,0,1,0,0,0,2,64,0,0,1,0,0,0,32,0,0,0,2,0,0,0,4,0,0,0,6,128,48,0,8,0,0,0,9,0,0,0,0,0,0,0,86,0,0,5,242,0,16,0,1,0,0,0,70,14,16,0,1,0,0,0,57,0,0,10,242,0,16,0,2,0,0,0,70,14,16,0,1,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,0,4,3,10,0,16,0,2,0,0,0,50,0,0,14,98,0,16,0,0,0,0,0,6,17,16,0,0,0,0,0,166,139,48,0,0,0,0,0,0,0,0,0,23,0,0,0,2,64,0,0,0,0,0,0,0,0,0,191,0,0,0,191,0,0,0,0,50,0,0,11,130,0,16,0,0,0,0,0,10,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,1,64,0,0,0,0,0,63,1,64,0,0,0,0,128,63,52,0,0,7,130,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,1,64,0,0,0,0,128,63,129,0,0,5,130,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,15,0,0,7,34,0,16,0,1,0,0,0,150,5,16,0,0,0,0,0,150,5,16,0,0,0,0,0,50,0,0,11,66,0,16,0,1,0,0,0,10,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,1,0,0,0,86,9,16,0,0,0,0,0,166,10,16,0,1,0,0,0,50,0,0,12,50,0,16,0,3,0,0,0,230,10,16,0,1,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,0,0,0,0,0,31,0,0,5,42,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,69,0,0,11,114,0,16,0,4,0,0,0,70,0,16,0,3,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,66,0,16,0,1,0,0,0,26,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,52,0,0,7,66,0,16,0,3,0,0,0,42,0,16,0,4,0,0,0,42,0,16,0,1,0,0,0,27,0,0,5,66,0,16,0,1,0,0,0,42,0,16,0,3,0,0,0,1,0,0,7,66,0,16,0,1,0,0,0,42,0,16,0,1,0,0,0,1,64,0,0,0,0,128,127,32,0,0,7,66,0,16,0,1,0,0,0,42,0,16,0,1,0,0,0,1,64,0,0,0,0,128,127,31,0,4,3,42,0,16,0,1,0,0,0,54,0,0,8,114,0,16,0,5,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,21,0,0,1,31,0,0,3,42,0,16,0,1,0,0,0,54,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,4,0,0,0,54,0,0,5,66,0,16,0,3,0,0,0,1,64,0,0,0,0,128,63,21,0,0,1,18,0,0,1,0,0,0,9,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,26,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,50,0,0,11,66,0,16,0,1,0,0,0,10,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,1,0,0,0,86,9,16,0,0,0,0,0,166,10,16,0,1,0,0,0,50,0,0,12,194,0,16,0,1,0,0,0,166,14,16,0,1,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,0,0,0,9,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,26,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,50,0,0,11,34,0,16,0,1,0,0,0,10,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,98,0,16,0,0,0,0,0,86,6,16,0,0,0,0,0,86,5,16,0,1,0,0,0,50,0,0,12,98,0,16,0,0,0,0,0,86,6,16,0,0,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,63,0,0,0,63,0,0,0,0,69,0,0,11,114,0,16,0,4,0,0,0,70,0,16,0,3,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,34,0,16,0,1,0,0,0,26,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,52,0,0,7,34,0,16,0,1,0,0,0,42,0,16,0,4,0,0,0,26,0,16,0,1,0,0,0,27,0,0,5,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,1,0,0,7,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,127,32,0,0,7,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,127,31,0,4,3,26,0,16,0,1,0,0,0,54,0,0,5,18,0,16,0,5,0,0,0,1,64,0,0,0,0,128,63,21,0,0,1,31,0,0,3,26,0,16,0,1,0,0,0,54,0,0,5,18,0,16,0,5,0,0,0,10,0,16,0,4,0,0,0,21,0,0,1,69,0,0,11,226,0,16,0,1,0,0,0,230,10,16,0,1,0,0,0,54,121,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,56,0,0,7,226,0,16,0,3,0,0,0,166,7,16,0,1,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,34,0,16,0,1,0,0,0,26,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,52,0,0,7,34,0,16,0,1,0,0,0,42,0,16,0,3,0,0,0,26,0,16,0,1,0,0,0,27,0,0,5,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,1,0,0,7,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,127,32,0,0,7,34,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,127,1,0,0,7,18,0,16,0,3,0,0,0,26,0,16,0,1,0,0,0,1,64,0,0,0,0,128,191,31,0,4,3,26,0,16,0,1,0,0,0,54,0,0,5,34,0,16,0,5,0,0,0,1,64,0,0,0,0,128,63,21,0,0,1,31,0,0,3,26,0,16,0,1,0,0,0,54,0,0,5,34,0,16,0,5,0,0,0,26,0,16,0,3,0,0,0,21,0,0,1,69,0,0,11,226,0,16,0,1,0,0,0,150,5,16,0,0,0,0,0,54,121,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,56,0,0,7,226,0,16,0,1,0,0,0,86,14,16,0,1,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,42,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,58,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,27,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,32,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,31,0,4,3,26,0,16,0,0,0,0,0,54,0,0,5,66,0,16,0,5,0,0,0,1,64,0,0,0,0,128,63,21,0,0,1,31,0,0,3,26,0,16,0,0,0,0,0,54,0,0,5,66,0,16,0,5,0,0,0,58,0,16,0,1,0,0,0,21,0,0,1,21,0,0,1,54,0,0,7,34,0,16,0,0,0,0,0,10,128,48,0,2,0,0,0,3,0,0,0,0,0,0,0,18,0,0,1,28,0,0,5,98,0,16,0,0,0,0,0,6,17,16,0,0,0,0,0,86,0,0,5,98,0,16,0,0,0,0,0,86,6,16,0,0,0,0,0,27,0,0,5,50,0,16,0,4,0,0,0,150,5,16,0,0,0,0,0,54,0,0,8,194,0,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,45,0,0,8,226,0,16,0,1,0,0,0,70,14,16,0,4,0,0,0,54,121,32,0,0,0,0,0,0,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,150,7,16,0,1,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,3,0,0,0,10,0,16,0,3,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,42,0,16,0,3,0,0,0,26,0,16,0,0,0,0,0,27,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,32,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,31,0,4,3,26,0,16,0,0,0,0,0,54,0,0,8,114,0,16,0,5,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,21,0,0,1,31,0,0,3,26,0,16,0,0,0,0,0,54,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,3,0,0,0,21,0,0,1,54,0,0,8,162,0,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,63,21,0,0,1,31,0,4,3,26,0,16,0,2,0,0,0,1,0,0,9,66,0,16,0,0,0,0,0,1,64,0,0,2,0,0,0,10,128,48,0,3,0,0,0,4,0,0,0,3,0,0,0,43,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,57,0,0,10,66,0,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,42,0,16,0,0,0,0,0,55,0,0,15,98,0,16,0,1,0,0,0,166,10,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,128,63,0,0,0,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,128,63,0,0,0,0,167,0,0,10,66,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,1,64,0,0,0,0,0,0,6,112,32,0,1,0,0,0,1,0,0,0,50,0,0,9,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,26,0,16,0,1,0,0,0,42,0,16,0,1,0,0,0,56,0,0,9,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,58,128,48,0,3,0,0,0,4,0,0,0,0,0,0,0,24,0,0,7,34,0,16,0,1,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,31,0,4,3,26,0,16,0,1,0,0,0,54,0,0,5,114,0,16,0,3,0,0,0,70,2,16,0,5,0,0,0,21,0,0,1,31,0,0,3,26,0,16,0,1,0,0,0,57,0,0,10,18,0,16,0,1,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,10,0,16,0,1,0,0,0,56,0,0,9,98,0,16,0,1,0,0,0,6,17,16,0,0,0,0,0,166,139,48,0,0,0,0,0,0,0,0,0,23,0,0,0,50,0,0,14,50,0,16,0,2,0,0,0,230,138,48,0,0,0,0,0,0,0,0,0,23,0,0,0,70,16,16,0,0,0,0,0,2,64,0,0,0,0,0,191,0,0,0,191,0,0,0,0,0,0,0,0,0,0,0,10,50,0,16,0,2,0,0,0,70,0,16,0,2,0,0,0,70,128,48,128,65,0,0,0,3,0,0,0,4,0,0,0,1,0,0,0,49,0,0,10,50,0,16,0,4,0,0,0,70,0,16,0,2,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,50,0,0,15,194,0,16,0,4,0,0,0,6,20,16,128,65,0,0,0,0,0,0,0,166,142,48,0,0,0,0,0,0,0,0,0,23,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,128,63,0,0,128,63,55,0,0,9,98,0,16,0,1,0,0,0,6,1,16,0,4,0,0,0,166,11,16,0,4,0,0,0,86,6,16,0,1,0,0,0,1,0,0,9,130,0,16,0,1,0,0,0,1,64,0,0,1,0,0,0,10,128,48,0,3,0,0,0,4,0,0,0,3,0,0,0,43,0,0,5,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,15,0,0,7,130,0,16,0,3,0,0,0,70,0,16,0,2,0,0,0,70,0,16,0,2,0,0,0,68,0,0,5,18,0,16,0,4,0,0,0,58,0,16,0,3,0,0,0,56,0,0,7,50,0,16,0,4,0,0,0,22,5,16,0,2,0,0,0,6,0,16,0,4,0,0,0,56,0,0,9,50,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,246,143,48,0,3,0,0,0,4,0,0,0,2,0,0,0,27,0,0,6,50,0,16,0,4,0,0,0,70,0,16,128,129,0,0,0,4,0,0,0,30,0,0,7,18,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,43,0,0,5,34,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,87,0,0,7,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,61,0,0,0,28,0,0,5,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,85,0,0,7,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,1,64,0,0,16,0,0,0,86,0,0,5,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,27,0,0,5,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,87,0,0,7,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,38,0,0,8,0,208,0,0,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,9,0,0,0,43,0,0,5,34,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,28,0,0,5,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,85,0,0,7,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,1,64,0,0,4,0,0,0,86,0,0,5,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,27,0,0,5,34,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,87,0,0,7,18,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,38,0,0,8,0,208,0,0,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,45,235,212,39,86,0,0,5,34,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,85,0,0,7,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,15,0,0,0,86,0,0,5,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,27,0,0,5,50,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,87,0,0,7,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,26,0,16,0,4,0,0,0,43,0,0,5,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,28,0,0,5,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,86,0,0,5,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,56,0,0,7,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,0,0,128,47,57,0,0,10,130,0,16,0,1,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,58,0,16,0,1,0,0,0,55,0,0,9,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,0,0,128,63,31,0,4,3,10,0,16,0,1,0,0,0,75,0,0,5,18,0,16,0,1,0,0,0,58,0,16,0,3,0,0,0,52,0,0,7,18,0,16,0,1,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,14,0,0,10,18,0,16,0,1,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,10,0,16,0,1,0,0,0,56,0,0,10,50,0,16,0,4,0,0,0,150,5,16,0,1,0,0,0,166,138,48,128,65,0,0,0,3,0,0,0,4,0,0,0,2,0,0,0,56,0,0,7,50,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,70,0,16,0,4,0,0,0,56,0,0,7,50,0,16,0,4,0,0,0,246,15,16,0,1,0,0,0,70,0,16,0,4,0,0,0,50,0,0,15,242,0,16,0,6,0,0,0,70,4,16,0,4,0,0,0,2,64,0,0,180,162,145,58,180,162,145,58,10,215,35,60,10,215,35,60,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,6,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,6,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,70,0,16,0,6,0,0,0,70,0,16,0,6,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,6,4,16,0,6,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,7,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,15,242,0,16,0,8,0,0,0,70,4,16,0,4,0,0,0,2,64,0,0,180,162,17,59,180,162,17,59,14,116,90,59,14,116,90,59,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,8,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,8,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,70,0,16,0,8,0,0,0,70,0,16,0,8,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,6,4,16,0,8,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,9,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,50,0,0,12,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,9,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,230,10,16,0,8,0,0,0,230,10,16,0,8,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,166,14,16,0,8,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,8,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,7,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,242,0,16,0,8,0,0,0,70,4,16,0,4,0,0,0,2,64,0,0,180,162,145,59,180,162,145,59,97,11,182,59,97,11,182,59,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,8,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,8,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,70,0,16,0,8,0,0,0,70,0,16,0,8,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,6,4,16,0,8,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,9,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,7,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,7,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,230,10,16,0,8,0,0,0,230,10,16,0,8,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,166,14,16,0,8,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,8,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,7,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,242,0,16,0,8,0,0,0,70,4,16,0,4,0,0,0,2,64,0,0,14,116,218,59,14,116,218,59,187,220,254,59,187,220,254,59,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,8,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,8,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,70,0,16,0,8,0,0,0,70,0,16,0,8,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,6,4,16,0,8,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,9,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,7,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,7,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,230,10,16,0,8,0,0,0,230,10,16,0,8,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,194,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,166,14,16,0,8,0,0,0,50,0,0,12,194,0,16,0,4,0,0,0,166,14,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,8,0,0,0,230,10,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,7,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,50,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,2,64,0,0,180,162,17,60,180,162,17,60,0,0,0,0,0,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,0,0,0,0,0,0,50,0,0,11,50,0,16,0,4,0,0,0,70,0,16,0,2,0,0,0,70,0,16,0,4,0,0,0,70,128,48,0,3,0,0,0,4,0,0,0,1,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,70,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,50,0,0,9,18,0,16,0,1,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,50,0,16,0,4,0,0,0,6,0,16,0,1,0,0,0,70,0,16,0,4,0,0,0,50,0,0,12,50,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,0,0,0,0,0,72,0,0,13,114,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,7,0,0,0,15,0,0,7,18,0,16,0,1,0,0,0,230,10,16,0,6,0,0,0,230,10,16,0,6,0,0,0,50,0,0,9,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,50,0,16,0,6,0,0,0,86,5,16,0,0,0,0,0,230,10,16,0,6,0,0,0,50,0,0,12,162,0,16,0,0,0,0,0,6,4,16,0,6,0,0,0,246,15,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,63,0,0,0,0,0,0,0,63,72,0,0,13,114,0,16,0,6,0,0,0,214,5,16,0,0,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,4,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,4,0,0,0,56,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,130,48,0,3,0,0,0,4,0,0,0,0,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,42,0,16,0,4,0,0,0,26,0,16,0,0,0,0,0,27,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,86,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,27,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,32,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,31,0,4,3,26,0,16,0,0,0,0,0,54,0,0,8,114,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,21,0,0,1,31,0,0,3,26,0,16,0,0,0,0,0,54,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,4,0,0,0,21,0,0,1,56,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,5,0,0,0,70,130,48,0,3,0,0,0,4,0,0,0,0,0,0,0,50,0,0,12,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,18,0,0,1,75,0,0,5,34,0,16,0,0,0,0,0,58,0,16,0,3,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,63,14,0,0,10,34,0,16,0,0,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,26,0,16,0,0,0,0,0,56,0,0,10,50,0,16,0,1,0,0,0,150,5,16,0,1,0,0,0,166,138,48,128,65,0,0,0,3,0,0,0,4,0,0,0,2,0,0,0,56,0,0,7,162,0,16,0,0,0,0,0,86,5,16,0,0,0,0,0,6,4,16,0,1,0,0,0,56,0,0,7,162,0,16,0,0,0,0,0,246,15,16,0,1,0,0,0,86,13,16,0,0,0,0,0,50,0,0,15,242,0,16,0,1,0,0,0,214,13,16,0,0,0,0,0,2,64,0,0,180,162,145,58,180,162,145,58,10,215,35,60,10,215,35,60,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,1,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,1,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,0,0,0,10,242,0,16,0,1,0,0,0,70,14,16,0,1,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,6,0,0,0,70,0,16,0,1,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,15,242,0,16,0,7,0,0,0,214,13,16,0,0,0,0,0,2,64,0,0,180,162,17,59,180,162,17,59,14,116,90,59,14,116,90,59,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,7,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,7,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,0,0,0,10,242,0,16,0,7,0,0,0,70,14,16,0,7,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,8,0,0,0,70,0,16,0,7,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,8,0,0,0,72,0,0,13,114,0,16,0,7,0,0,0,230,10,16,0,7,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,242,0,16,0,7,0,0,0,214,13,16,0,0,0,0,0,2,64,0,0,180,162,145,59,180,162,145,59,97,11,182,59,97,11,182,59,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,7,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,7,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,0,0,0,10,242,0,16,0,7,0,0,0,70,14,16,0,7,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,8,0,0,0,70,0,16,0,7,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,72,0,0,13,114,0,16,0,7,0,0,0,230,10,16,0,7,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,242,0,16,0,7,0,0,0,214,13,16,0,0,0,0,0,2,64,0,0,14,116,218,59,14,116,218,59,187,220,254,59,187,220,254,59,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,50,0,0,11,242,0,16,0,7,0,0,0,70,4,16,0,2,0,0,0,70,14,16,0,7,0,0,0,70,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,0,0,0,10,242,0,16,0,7,0,0,0,70,14,16,0,7,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,63,72,0,0,13,114,0,16,0,8,0,0,0,70,0,16,0,7,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,72,0,0,13,114,0,16,0,7,0,0,0,230,10,16,0,7,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,162,0,16,0,0,0,0,0,86,13,16,0,0,0,0,0,2,64,0,0,0,0,0,0,180,162,17,60,0,0,0,0,180,162,17,60,2,64,0,0,0,0,0,0,0,0,128,63,0,0,0,0,0,0,128,63,50,0,0,11,162,0,16,0,0,0,0,0,6,4,16,0,2,0,0,0,86,13,16,0,0,0,0,0,6,132,48,0,3,0,0,0,4,0,0,0,1,0,0,0,0,0,0,10,162,0,16,0,0,0,0,0,86,13,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,63,0,0,0,0,0,0,0,63,72,0,0,13,114,0,16,0,7,0,0,0,214,5,16,0,0,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,72,0,0,13,114,0,16,0,1,0,0,0,230,10,16,0,1,0,0,0,70,126,32,0,0,0,0,0,0,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,0,0,12,114,0,16,0,6,0,0,0,70,2,16,0,1,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,130,48,0,3,0,0,0,4,0,0,0,0,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,6,16,16,0,2,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,6,0,0,0,10,0,16,0,6,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,42,0,16,0,6,0,0,0,26,0,16,0,0,0,0,0,27,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,86,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,27,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,32,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,127,31,0,4,3,26,0,16,0,0,0,0,0,54,0,0,8,114,0,16,0,1,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,21,0,0,1,31,0,0,3,26,0,16,0,0,0,0,0,54,0,0,5,114,0,16,0,1,0,0,0,70,2,16,0,6,0,0,0,21,0,0,1,56,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,5,0,0,0,70,130,48,0,3,0,0,0,4,0,0,0,0,0,0,0,50,0,0,12,114,0,16,0,4,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,205,204,204,61,205,204,204,61,205,204,204,61,0,0,0,0,70,2,16,0,1,0,0,0,21,0,0,1,49,0,0,9,34,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,10,128,48,0,3,0,0,0,4,0,0,0,2,0,0,0,31,0,4,3,26,0,16,0,0,0,0,0,75,0,0,5,34,0,16,0,0,0,0,0,58,0,16,0,3,0,0,0,50,32,0,13,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,42,128,48,0,3,0,0,0,4,0,0,0,1,0,0,0,58,128,48,0,3,0,0,0,4,0,0,0,1,0,0,0,56,0,0,7,130,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,50,0,0,9,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,0,192,1,64,0,0,0,0,64,64,56,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,50,0,0,13,34,0,16,0,0,0,0,0,10,128,48,0,3,0,0,0,4,0,0,0,2,0,0,0,26,0,16,0,0,0,0,0,26,128,48,0,3,0,0,0,4,0,0,0,2,0,0,0,0,0,0,8,114,0,16,0,1,0,0,0,70,2,16,128,65,0,0,0,5,0,0,0,70,2,16,0,4,0,0,0,50,0,0,9,114,0,16,0,4,0,0,0,86,5,16,0,0,0,0,0,70,2,16,0,1,0,0,0,70,2,16,0,5,0,0,0,21,0,0,1,0,0,0,8,114,0,16,0,1,0,0,0,70,2,16,128,65,0,0,0,5,0,0,0,70,2,16,0,4,0,0,0,50,0,0,9,114,0,16,0,5,0,0,0,166,10,16,0,0,0,0,0,70,2,16,0,1,0,0,0,70,2,16,0,5,0,0,0,18,0,0,1,54,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,3,0,0,0,21,0,0,1,21,0,0,1,14,0,0,7,226,0,16,0,0,0,0,0,6,25,16,0,1,0,0,0,246,31,16,0,1,0,0,0,16,0,0,7,34,0,16,0,0,0,0,0,150,7,16,0,0,0,0,0,150,7,16,0,0,0,0,0,68,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,56,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,50,32,0,14,66,0,16,0,0,0,0,0,26,0,16,128,129,0,0,0,0,0,0,0,10,128,48,0,1,0,0,0,2,0,0,0,0,0,0,0,26,128,48,0,1,0,0,0,2,0,0,0,0,0,0,0,0,0,0,8,66,0,16,0,0,0,0,0,42,0,16,128,65,0,0,0,0,0,0,0,1,64,0,0,0,0,128,63,56,0,0,9,34,0,16,0,0,0,0,0,26,0,16,128,129,0,0,0,0,0,0,0,26,0,16,128,129,0,0,0,0,0,0,0,56,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,56,0,0,7,34,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,51,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,63,56,0,0,7,114,0,16,0,1,0,0,0,86,5,16,0,0,0,0,0,70,2,16,0,5,0,0,0,31,0,4,3,42,0,16,0,2,0,0,0,50,0,0,13,194,0,16,0,0,0,0,0,166,142,48,0,4,0,0,0,5,0,0,0,0,0,0,0,6,132,48,0,0,0,0,0,0,0,0,0,23,0,0,0,6,20,16,0,0,0,0,0,56,0,0,9,194,0,16,0,0,0,0,0,166,14,16,0,0,0,0,0,246,143,48,0,4,0,0,0,5,0,0,0,1,0,0,0,65,0,0,5,194,0,16,0,0,0,0,0,166,14,16,0,0,0,0,0,15,0,0,10,130,0,16,0,1,0,0,0,230,10,16,0,0,0,0,0,2,64,0,0,67,113,137,61,144,69,191,59,0,0,0,0,0,0,0,0,26,0,0,5,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,56,0,0,7,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,1,64,0,0,130,238,83,66,26,0,0,5,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,49,0,0,9,18,0,16,0,2,0,0,0,58,0,16,0,1,0,0,0,10,128,48,0,4,0,0,0,5,0,0,0,1,0,0,0,31,0,4,3,10,0,16,0,2,0,0,0,56,0,0,7,66,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,28,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,86,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,27,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,87,0,0,7,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,47,96,188,0,86,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,27,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,38,0,0,8,0,208,0,0,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,185,121,55,0,86,0,0,5,130,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,41,0,0,7,18,0,16,0,2,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,6,0,0,0,86,0,0,5,18,0,16,0,2,0,0,0,10,0,16,0,2,0,0,0,85,0,0,7,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,26,0,0,0,86,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,27,0,0,5,194,0,16,0,0,0,0,0,166,14,16,0,0,0,0,0,27,0,0,5,18,0,16,0,2,0,0,0,10,0,16,0,2,0,0,0,87,0,0,7,130,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,10,0,16,0,2,0,0,0,87,0,0,7,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,58,0,16,0,0,0,0,0,43,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,28,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,86,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,56,0,0,7,18,0,16,0,2,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,0,0,128,47,18,0,0,1,54,0,0,5,18,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,21,0,0,1,56,0,0,7,66,0,16,0,0,0,0,0,58,0,16,0,1,0,0,0,1,64,0,0,5,95,61,68,26,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,49,0,0,9,130,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,10,128,48,0,4,0,0,0,5,0,0,0,1,0,0,0,31,0,4,3,58,0,16,0,0,0,0,0,54,0,0,5,130,0,16,0,0,0,0,0,1,64,0,0,228,194,110,190,18,0,0,1,54,0,0,5,130,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,21,0,0,1,56,0,0,7,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,5,95,61,68,26,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,49,0,0,9,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,10,128,48,0,4,0,0,0,5,0,0,0,1,0,0,0,31,0,4,3,42,0,16,0,0,0,0,0,54,0,0,5,34,0,16,0,2,0,0,0,1,64,0,0,228,194,110,190,18,0,0,1,54,0,0,5,34,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,21,0,0,1,56,0,0,9,50,0,16,0,2,0,0,0,70,0,16,0,2,0,0,0,70,128,48,0,4,0,0,0,5,0,0,0,0,0,0,0,56,0,0,9,66,0,16,0,2,0,0,0,58,0,16,0,0,0,0,0,26,128,48,0,4,0,0,0,5,0,0,0,0,0,0,0,15,0,0,10,18,0,16,0,3,0,0,0,134,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,188,116,179,63,0,0,0,0,0,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,0,0,128,63,197,32,176,190,180,200,54,191,0,0,0,0,15,0,0,10,66,0,16,0,3,0,0,0,70,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,229,208,226,63,0,0,0,0,0,0,0,0,16,32,0,10,66,0,16,0,0,0,0,0,70,2,16,0,1,0,0,0,2,64,0,0,135,22,153,62,86,14,45,190,0,0,0,63,0,0,0,0,0,0,0,8,66,0,16,0,0,0,0,0,42,0,16,128,65,0,0,0,0,0,0,0,1,64,0,0,0,0,128,63,47,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,56,0,0,9,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,26,128,48,0,4,0,0,0,5,0,0,0,1,0,0,0,25,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,56,0,0,9,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,42,128,48,0,4,0,0,0,5,0,0,0,1,0,0,0,50,0,0,10,114,0,16,0,2,0,0,0,70,2,16,128,65,0,0,0,5,0,0,0,86,5,16,0,0,0,0,0,70,2,16,0,3,0,0,0,50,0,0,9,114,0,16,0,1,0,0,0,166,10,16,0,0,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,1,0,0,0,21,0,0,1,31,0,4,3,58,0,16,0,2,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,42,0,16,0,1,0,0,0,26,0,16,0,1,0,0,0,52,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,10,0,16,0,1,0,0,0,51,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,200,66,47,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,0,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,63,52,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,56,0,0,7,66,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,59,170,184,191,25,0,0,5,66,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,0,0,0,9,34,0,16,0,0,0,0,0,42,0,16,128,65,0,0,0,0,0,0,0,26,0,16,128,65,0,0,0,0,0,0,0,0,0,0,7,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,128,63,25,0,0,5,34,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,56,0,0,7,226,0,16,0,0,0,0,0,86,5,16,0,0,0,0,0,6,9,16,0,1,0,0,0,54,32,0,5,114,0,16,0,2,0,0,0,150,7,16,0,0,0,0,0,29,0,0,10,114,0,16,0,3,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,2,0,0,0,56,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,2,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,50,0,0,15,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,32,0,9,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,5,0,0,0,86,0,0,5,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,24,0,0,7,130,0,16,0,1,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,2,0,0,0,2,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,50,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,3,0,0,0,246,15,16,0,3,0,0,0,246,15,16,0,2,0,0,0,72,0,0,13,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,126,32,0,2,0,0,0,2,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,2,0,0,0,2,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,72,0,0,13,114,0,16,0,5,0,0,0,246,15,16,0,2,0,0,0,70,126,32,0,2,0,0,0,2,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,49,0,0,7,130,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,58,0,16,0,2,0,0,0,31,0,4,3,58,0,16,0,3,0,0,0,51,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,63,29,0,0,7,130,0,16,0,4,0,0,0,1,64,0,0,28,46,77,59,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,82,184,78,65,47,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,85,85,213,62,25,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,61,10,135,63,1,64,0,0,174,71,97,189,55,32,0,9,130,0,16,0,3,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,4,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,2,0,0,0,2,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,4,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,4,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,4,0,0,0,0,0,0,7,130,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,14,0,0,10,130,0,16,0,4,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,4,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,4,0,0,0,72,0,0,13,114,0,16,0,6,0,0,0,246,15,16,0,3,0,0,0,70,126,32,0,2,0,0,0,2,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,3,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,52,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,7,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,7,0,0,0,52,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,5,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,50,0,0,15,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,5,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,5,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,6,0,0,0,56,32,0,7,114,0,16,0,8,0,0,0,150,7,16,0,0,0,0,0,246,15,16,0,2,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,50,0,0,15,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,8,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,26,0,16,0,6,0,0,0,10,0,16,0,6,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,42,0,16,0,6,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,171,170,170,62,52,0,0,7,130,0,16,0,4,0,0,0,42,0,16,0,8,0,0,0,26,0,16,0,8,0,0,0,52,0,0,7,130,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,10,0,16,0,8,0,0,0,50,0,0,10,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,171,170,170,62,58,0,16,128,65,0,0,0,4,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,246,15,16,0,2,0,0,0,70,2,16,0,5,0,0,0,14,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,246,15,16,0,3,0,0,0,0,0,0,8,114,0,16,0,5,0,0,0,70,2,16,128,65,0,0,0,5,0,0,0,70,2,16,0,7,0,0,0,52,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,29,0,0,10,114,0,16,0,7,0,0,0,2,64,0,0,230,174,37,61,230,174,37,61,230,174,37,61,0,0,0,0,70,2,16,0,5,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,145,131,158,61,145,131,158,61,145,131,158,61,0,0,0,0,0,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,174,71,97,61,174,71,97,61,174,71,97,61,0,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,111,167,114,63,111,167,114,63,111,167,114,63,0,0,0,0,47,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,154,153,25,64,154,153,25,64,154,153,25,64,0,0,0,0,25,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,55,0,0,9,114,0,16,0,5,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,5,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,32,0,15,114,0,16,0,7,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,6,0,0,0,70,2,16,128,129,0,0,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,5,0,0,0,50,0,0,15,114,0,16,0,5,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,5,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,0,0,0,8,130,0,16,0,2,0,0,0,10,0,16,128,65,0,0,0,7,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,18,0,16,0,5,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,51,51,115,63,54,0,0,8,98,0,16,0,5,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,5,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,18,0,16,0,5,0,0,0,2,64,0,0,139,157,32,63,201,151,168,62,11,105,49,61,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,5,0,0,0,2,64,0,0,225,130,141,61,0,103,107,63,1,41,58,60,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,5,0,0,0,2,64,0,0,87,71,134,60,82,64,180,61,187,69,101,63,0,0,0,0,70,2,16,0,6,0,0,0,52,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,248,138,212,63,166,111,22,191,79,50,149,189,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,82,20,255,189,221,2,145,63,4,204,8,188,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,233,176,148,188,79,252,205,189,137,50,143,63,0,0,0,0,70,2,16,0,5,0,0,0,21,0,0,1,16,0,0,10,18,0,16,0,5,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,150,7,16,0,0,0,0,0,16,0,0,10,34,0,16,0,5,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,150,7,16,0,0,0,0,0,16,0,0,10,66,0,16,0,5,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,150,7,16,0,0,0,0,0,50,32,0,15,114,0,16,0,6,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,5,0,0,0,70,2,16,128,129,0,0,0,5,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,18,0,16,0,5,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,5,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,5,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,2,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,18,0,16,0,5,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,5,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,5,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,32,0,15,114,0,16,0,4,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,5,0,0,0,70,2,16,128,129,0,0,0,5,0,0,0,56,0,0,10,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,5,0,0,0,70,2,16,0,5,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,18,0,16,0,5,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,8,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,8,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,4,0,0,0,15,0,0,7,130,0,16,0,2,0,0,0,70,0,16,0,6,0,0,0,70,0,16,0,6,0,0,0,75,0,0,5,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,15,0,0,7,130,0,16,0,3,0,0,0,70,0,16,0,7,0,0,0,70,0,16,0,7,0,0,0,75,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,15,0,0,7,18,0,16,0,4,0,0,0,150,5,16,0,8,0,0,0,150,5,16,0,8,0,0,0,75,0,0,5,18,0,16,0,4,0,0,0,10,0,16,0,4,0,0,0,24,0,0,7,34,0,16,0,4,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,3,0,0,0,55,0,0,9,130,0,16,0,2,0,0,0,26,0,16,0,4,0,0,0,1,64,0,0,0,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,10,0,16,0,4,0,0,0,24,0,0,7,130,0,16,0,3,0,0,0,10,0,16,0,4,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,10,0,16,0,4,0,0,0,55,0,0,9,130,0,16,0,2,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,0,0,128,63,58,0,16,0,2,0,0,0,56,0,0,7,98,0,16,0,5,0,0,0,246,15,16,0,2,0,0,0,86,6,16,0,8,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,5,0,0,0,56,0,0,7,114,0,16,0,5,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,18,0,16,0,5,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,5,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,5,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,4,0,0,0,49,0,0,9,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,26,128,48,0,5,0,0,0,6,0,0,0,0,0,0,0,31,0,4,3,58,0,16,0,2,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,3,0,0,0,3,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,50,0,0,9,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,246,15,16,0,3,0,0,0,246,15,16,0,2,0,0,0,72,0,0,13,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,126,32,0,3,0,0,0,3,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,3,0,0,0,3,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,72,0,0,13,114,0,16,0,4,0,0,0,246,15,16,0,2,0,0,0,70,126,32,0,3,0,0,0,3,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,49,0,0,7,130,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,58,0,16,0,2,0,0,0,31,0,4,3,58,0,16,0,3,0,0,0,51,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,63,29,0,0,7,130,0,16,0,4,0,0,0,1,64,0,0,28,46,77,59,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,82,184,78,65,47,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,85,85,213,62,25,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,61,10,135,63,1,64,0,0,174,71,97,189,55,32,0,9,130,0,16,0,3,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,4,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,3,0,0,0,3,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,4,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,4,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,4,0,0,0,0,0,0,7,130,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,14,0,0,10,130,0,16,0,4,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,4,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,4,0,0,0,72,0,0,13,114,0,16,0,6,0,0,0,246,15,16,0,3,0,0,0,70,126,32,0,3,0,0,0,3,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,3,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,52,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,7,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,7,0,0,0,52,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,4,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,56,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,50,0,0,15,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,4,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,6,0,0,0,56,32,0,7,114,0,16,0,8,0,0,0,150,7,16,0,0,0,0,0,246,15,16,0,2,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,50,0,0,15,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,8,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,26,0,16,0,6,0,0,0,10,0,16,0,6,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,42,0,16,0,6,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,171,170,170,62,52,0,0,7,130,0,16,0,4,0,0,0,42,0,16,0,8,0,0,0,26,0,16,0,8,0,0,0,52,0,0,7,130,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,10,0,16,0,8,0,0,0,50,0,0,10,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,171,170,170,62,58,0,16,128,65,0,0,0,4,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,246,15,16,0,2,0,0,0,70,2,16,0,4,0,0,0,14,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,246,15,16,0,3,0,0,0,0,0,0,8,114,0,16,0,4,0,0,0,70,2,16,128,65,0,0,0,4,0,0,0,70,2,16,0,7,0,0,0,52,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,29,0,0,10,114,0,16,0,7,0,0,0,2,64,0,0,230,174,37,61,230,174,37,61,230,174,37,61,0,0,0,0,70,2,16,0,4,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,145,131,158,61,145,131,158,61,145,131,158,61,0,0,0,0,0,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,174,71,97,61,174,71,97,61,174,71,97,61,0,0,0,0,56,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,111,167,114,63,111,167,114,63,111,167,114,63,0,0,0,0,47,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,56,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,154,153,25,64,154,153,25,64,154,153,25,64,0,0,0,0,25,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,55,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,3,0,0,0,50,32,0,15,114,0,16,0,7,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,6,0,0,0,70,2,16,128,129,0,0,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,0,0,15,114,0,16,0,4,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,4,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,0,0,0,8,130,0,16,0,2,0,0,0,10,0,16,128,65,0,0,0,7,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,18,0,16,0,4,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,51,51,115,63,54,0,0,8,98,0,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,139,157,32,63,201,151,168,62,11,105,49,61,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,225,130,141,61,0,103,107,63,1,41,58,60,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,87,71,134,60,82,64,180,61,187,69,101,63,0,0,0,0,70,2,16,0,6,0,0,0,52,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,248,138,212,63,166,111,22,191,79,50,149,189,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,82,20,255,189,221,2,145,63,4,204,8,188,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,233,176,148,188,79,252,205,189,137,50,143,63,0,0,0,0,70,2,16,0,4,0,0,0,21,0,0,1,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,150,7,16,0,0,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,150,7,16,0,0,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,150,7,16,0,0,0,0,0,50,32,0,15,114,0,16,0,6,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,4,0,0,0,70,2,16,128,129,0,0,0,4,0,0,0,56,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,2,0,0,0,50,0,0,15,114,0,16,0,2,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,56,0,0,10,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,18,0,16,0,2,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,2,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,2,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,3,0,0,0,50,32,0,15,114,0,16,0,3,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,2,0,0,0,70,2,16,128,129,0,0,0,2,0,0,0,56,0,0,10,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,56,0,0,7,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,2,0,0,0,15,0,0,7,18,0,16,0,2,0,0,0,70,0,16,0,6,0,0,0,70,0,16,0,6,0,0,0,15,0,0,7,34,0,16,0,2,0,0,0,70,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,15,0,0,7,66,0,16,0,2,0,0,0,150,5,16,0,7,0,0,0,150,5,16,0,7,0,0,0,75,0,0,5,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,24,0,0,7,130,0,16,0,2,0,0,0,26,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,18,0,16,0,2,0,0,0,10,0,16,0,2,0,0,0,26,0,16,0,2,0,0,0,55,0,0,9,18,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,10,0,16,0,2,0,0,0,56,0,0,7,18,0,16,0,2,0,0,0,10,0,16,0,2,0,0,0,42,0,16,0,2,0,0,0,24,0,0,7,34,0,16,0,2,0,0,0,42,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,18,0,16,0,2,0,0,0,10,0,16,0,2,0,0,0,42,0,16,0,2,0,0,0,55,0,0,9,18,0,16,0,2,0,0,0,26,0,16,0,2,0,0,0,1,64,0,0,0,0,128,63,10,0,16,0,2,0,0,0,56,0,0,7,98,0,16,0,3,0,0,0,6,0,16,0,2,0,0,0,86,6,16,0,7,0,0,0,16,0,0,10,18,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,2,0,0,0,56,0,0,7,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,2,0,0,0,0,0,0,8,114,0,16,0,2,0,0,0,70,2,16,128,65,0,0,0,5,0,0,0,70,2,16,0,3,0,0,0,50,0,0,11,114,0,16,0,2,0,0,0,86,133,48,0,5,0,0,0,6,0,0,0,0,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,5,0,0,0,49,0,0,9,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,42,128,48,0,5,0,0,0,6,0,0,0,0,0,0,0,31,0,4,3,58,0,16,0,2,0,0,0,54,32,0,5,114,0,16,0,3,0,0,0,70,2,16,0,2,0,0,0,29,0,0,10,114,0,16,0,4,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,3,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,3,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,32,0,9,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,4,0,0,0,4,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,50,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,246,15,16,0,3,0,0,0,246,15,16,0,2,0,0,0,72,0,0,13,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,126,32,0,4,0,0,0,4,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,4,0,0,0,4,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,72,0,0,13,114,0,16,0,6,0,0,0,246,15,16,0,2,0,0,0,70,126,32,0,4,0,0,0,4,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,49,0,0,7,130,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,58,0,16,0,2,0,0,0,31,0,4,3,58,0,16,0,3,0,0,0,51,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,63,29,0,0,7,130,0,16,0,4,0,0,0,1,64,0,0,28,46,77,59,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,82,184,78,65,47,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,85,85,213,62,25,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,61,10,135,63,1,64,0,0,174,71,97,189,55,32,0,9,130,0,16,0,3,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,18,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,22,126,32,0,4,0,0,0,4,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,4,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,10,0,16,0,0,0,0,0,0,0,0,7,130,0,16,0,5,0,0,0,10,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,14,0,0,10,130,0,16,0,5,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,5,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,5,0,0,0,72,0,0,13,114,0,16,0,7,0,0,0,246,15,16,0,3,0,0,0,70,126,32,0,4,0,0,0,4,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,3,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,52,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,50,0,0,15,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,8,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,6,0,0,0,52,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,7,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,7,0,0,0,56,32,0,7,114,0,16,0,9,0,0,0,246,15,16,0,2,0,0,0,70,2,16,0,2,0,0,0,29,0,0,10,114,0,16,0,10,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,9,0,0,0,56,0,0,10,114,0,16,0,11,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,50,0,0,15,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,11,0,0,0,70,2,16,0,9,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,26,0,16,0,7,0,0,0,10,0,16,0,7,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,42,0,16,0,7,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,171,170,170,62,52,0,0,7,130,0,16,0,4,0,0,0,42,0,16,0,9,0,0,0,26,0,16,0,9,0,0,0,52,0,0,7,130,0,16,0,4,0,0,0,58,0,16,0,4,0,0,0,10,0,16,0,9,0,0,0,50,0,0,10,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,171,170,170,62,58,0,16,128,65,0,0,0,4,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,246,15,16,0,2,0,0,0,70,2,16,0,6,0,0,0,14,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,246,15,16,0,3,0,0,0,0,0,0,8,114,0,16,0,6,0,0,0,70,2,16,128,65,0,0,0,6,0,0,0,70,2,16,0,8,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,230,174,37,61,230,174,37,61,230,174,37,61,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,145,131,158,61,145,131,158,61,145,131,158,61,0,0,0,0,0,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,174,71,97,61,174,71,97,61,174,71,97,61,0,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,111,167,114,63,111,167,114,63,111,167,114,63,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,154,153,25,64,154,153,25,64,154,153,25,64,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,55,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,32,0,15,114,0,16,0,8,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,7,0,0,0,70,2,16,128,129,0,0,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,7,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,8,0,0,0,16,0,0,10,18,0,16,0,8,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,34,0,16,0,8,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,66,0,16,0,8,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,6,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,0,0,0,8,130,0,16,0,2,0,0,0,10,0,16,128,65,0,0,0,8,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,18,0,16,0,6,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,51,51,115,63,54,0,0,8,98,0,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,8,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,139,157,32,63,201,151,168,62,11,105,49,61,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,225,130,141,61,0,103,107,63,1,41,58,60,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,87,71,134,60,82,64,180,61,187,69,101,63,0,0,0,0,70,2,16,0,7,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,248,138,212,63,166,111,22,191,79,50,149,189,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,82,20,255,189,221,2,145,63,4,204,8,188,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,233,176,148,188,79,252,205,189,137,50,143,63,0,0,0,0,70,2,16,0,6,0,0,0,21,0,0,1,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,2,0,0,0,50,32,0,15,114,0,16,0,7,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,6,0,0,0,70,2,16,128,129,0,0,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,3,0,0,0,50,0,0,15,114,0,16,0,3,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,32,0,15,114,0,16,0,4,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,3,0,0,0,70,2,16,128,129,0,0,0,3,0,0,0,56,0,0,10,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,8,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,8,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,3,0,0,0,15,0,0,7,130,0,16,0,2,0,0,0,70,0,16,0,7,0,0,0,70,0,16,0,7,0,0,0,75,0,0,5,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,15,0,0,7,18,0,16,0,3,0,0,0,70,0,16,0,6,0,0,0,70,0,16,0,6,0,0,0,15,0,0,7,34,0,16,0,3,0,0,0,150,5,16,0,8,0,0,0,150,5,16,0,8,0,0,0,75,0,0,5,50,0,16,0,3,0,0,0,70,0,16,0,3,0,0,0,24,0,0,7,66,0,16,0,3,0,0,0,10,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,10,0,16,0,3,0,0,0,55,0,0,9,130,0,16,0,2,0,0,0,42,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,58,0,16,0,2,0,0,0,56,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,26,0,16,0,3,0,0,0,24,0,0,7,18,0,16,0,3,0,0,0,26,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,26,0,16,0,3,0,0,0,55,0,0,9,130,0,16,0,2,0,0,0,10,0,16,0,3,0,0,0,1,64,0,0,0,0,128,63,58,0,16,0,2,0,0,0,56,0,0,7,98,0,16,0,4,0,0,0,246,15,16,0,2,0,0,0,86,6,16,0,8,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,3,0,0,0,0,0,0,8,114,0,16,0,3,0,0,0,70,2,16,128,65,0,0,0,2,0,0,0,70,2,16,0,4,0,0,0,50,0,0,11,114,0,16,0,2,0,0,0,166,138,48,0,5,0,0,0,6,0,0,0,0,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,2,0,0,0,21,0,0,1,18,0,0,1,54,32,0,5,114,0,16,0,3,0,0,0,70,2,16,0,5,0,0,0,29,0,0,10,114,0,16,0,4,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,3,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,3,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,32,0,9,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,4,0,0,0,4,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,50,0,0,9,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,246,15,16,0,3,0,0,0,246,15,16,0,2,0,0,0,72,0,0,13,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,70,126,32,0,4,0,0,0,4,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,130,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,134,119,32,0,4,0,0,0,4,0,0,0,18,0,0,1,54,0,0,5,130,0,16,0,2,0,0,0,10,0,16,0,0,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,14,0,0,10,130,0,16,0,2,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,58,0,16,0,2,0,0,0,72,0,0,13,114,0,16,0,6,0,0,0,246,15,16,0,2,0,0,0,70,126,32,0,4,0,0,0,4,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,130,0,16,0,2,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,49,0,0,7,130,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,58,0,16,0,2,0,0,0,31,0,4,3,58,0,16,0,3,0,0,0,51,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,128,63,29,0,0,7,130,0,16,0,4,0,0,0,1,64,0,0,28,46,77,59,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,82,184,78,65,47,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,56,0,0,7,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,85,85,213,62,25,0,0,5,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,50,0,0,9,130,0,16,0,3,0,0,0,58,0,16,0,3,0,0,0,1,64,0,0,61,10,135,63,1,64,0,0,174,71,97,189,55,32,0,9,130,0,16,0,3,0,0,0,58,0,16,0,4,0,0,0,58,0,16,0,5,0,0,0,58,0,16,0,3,0,0,0,31,0,4,3,58,0,16,0,1,0,0,0,61,0,0,8,18,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,22,126,32,0,4,0,0,0,4,0,0,0,21,0,0,1,0,0,0,7,130,0,16,0,1,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,0,0,128,191,14,0,0,7,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,10,0,16,0,0,0,0,0,0,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,14,0,0,10,18,0,16,0,0,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,128,63,10,0,16,0,0,0,0,0,50,0,0,9,18,0,16,0,0,0,0,0,58,0,16,0,3,0,0,0,58,0,16,0,1,0,0,0,10,0,16,0,0,0,0,0,72,0,0,13,114,0,16,0,7,0,0,0,6,0,16,0,0,0,0,0,70,126,32,0,4,0,0,0,4,0,0,0,0,96,32,0,1,0,0,0,1,0,0,0,1,64,0,0,0,0,0,0,16,0,0,10,18,0,16,0,0,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,14,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,58,0,16,0,2,0,0,0,52,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,56,0,0,10,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,50,0,0,15,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,8,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,6,0,0,0,52,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,29,0,0,10,114,0,16,0,9,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,10,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,7,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,7,0,0,0,56,32,0,7,114,0,16,0,9,0,0,0,6,0,16,0,0,0,0,0,70,2,16,0,5,0,0,0,29,0,0,10,114,0,16,0,10,0,0,0,2,64,0,0,28,46,77,59,28,46,77,59,28,46,77,59,0,0,0,0,70,2,16,0,9,0,0,0,56,0,0,10,114,0,16,0,11,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,82,184,78,65,82,184,78,65,82,184,78,65,0,0,0,0,47,0,0,5,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,85,85,213,62,85,85,213,62,85,85,213,62,0,0,0,0,25,0,0,5,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,50,0,0,15,114,0,16,0,9,0,0,0,70,2,16,0,9,0,0,0,2,64,0,0,61,10,135,63,61,10,135,63,61,10,135,63,0,0,0,0,2,64,0,0,174,71,97,189,174,71,97,189,174,71,97,189,0,0,0,0,55,0,0,9,114,0,16,0,9,0,0,0,70,2,16,0,10,0,0,0,70,2,16,0,11,0,0,0,70,2,16,0,9,0,0,0,0,0,0,7,18,0,16,0,0,0,0,0,26,0,16,0,7,0,0,0,10,0,16,0,7,0,0,0,0,0,0,7,18,0,16,0,0,0,0,0,42,0,16,0,7,0,0,0,10,0,16,0,0,0,0,0,56,0,0,7,130,0,16,0,1,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,171,170,170,62,52,0,0,7,130,0,16,0,2,0,0,0,42,0,16,0,9,0,0,0,26,0,16,0,9,0,0,0,52,0,0,7,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,10,0,16,0,9,0,0,0,50,0,0,10,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,171,170,170,62,58,0,16,128,65,0,0,0,2,0,0,0,52,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,6,0,16,0,0,0,0,0,70,2,16,0,6,0,0,0,14,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,246,15,16,0,1,0,0,0,0,0,0,8,114,0,16,0,6,0,0,0,70,2,16,128,65,0,0,0,6,0,0,0,70,2,16,0,8,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,29,0,0,10,114,0,16,0,8,0,0,0,2,64,0,0,230,174,37,61,230,174,37,61,230,174,37,61,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,9,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,145,131,158,61,145,131,158,61,145,131,158,61,0,0,0,0,0,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,174,71,97,61,174,71,97,61,174,71,97,61,0,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,111,167,114,63,111,167,114,63,111,167,114,63,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,154,153,25,64,154,153,25,64,154,153,25,64,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,55,0,0,9,114,0,16,0,6,0,0,0,70,2,16,0,8,0,0,0,70,2,16,0,9,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,32,0,15,114,0,16,0,8,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,8,0,0,0,70,2,16,0,8,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,7,0,0,0,70,2,16,128,129,0,0,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,7,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,8,0,0,0,16,0,0,10,18,0,16,0,8,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,34,0,16,0,8,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,66,0,16,0,8,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,6,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,10,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,0,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,6,0,0,0,52,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,0,0,0,8,18,0,16,0,0,0,0,0,10,0,16,128,65,0,0,0,8,0,0,0,10,0,16,0,0,0,0,0,56,0,0,7,18,0,16,0,6,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,51,51,115,63,54,0,0,8,98,0,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,8,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,7,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,7,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,7,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,139,157,32,63,201,151,168,62,11,105,49,61,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,225,130,141,61,0,103,107,63,1,41,58,60,0,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,87,71,134,60,82,64,180,61,187,69,101,63,0,0,0,0,70,2,16,0,7,0,0,0,52,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,248,138,212,63,166,111,22,191,79,50,149,189,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,82,20,255,189,221,2,145,63,4,204,8,188,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,233,176,148,188,79,252,205,189,137,50,143,63,0,0,0,0,70,2,16,0,6,0,0,0,21,0,0,1,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,5,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,5,0,0,0,50,32,0,15,114,0,16,0,7,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,7,0,0,0,70,2,16,0,7,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,6,0,0,0,70,2,16,128,129,0,0,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,70,2,16,0,7,0,0,0,16,0,0,10,18,0,16,0,7,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,34,0,16,0,7,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,6,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,3,0,0,0,50,0,0,15,114,0,16,0,3,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,51,0,0,10,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,15,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,10,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,6,0,0,0,70,2,16,0,6,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,6,0,0,0,16,0,0,10,18,0,16,0,6,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,6,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,4,0,0,0,50,32,0,15,114,0,16,0,4,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,4,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,3,0,0,0,70,2,16,128,129,0,0,0,3,0,0,0,56,0,0,10,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,8,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,8,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,3,0,0,0,15,0,0,7,18,0,16,0,0,0,0,0,70,0,16,0,7,0,0,0,70,0,16,0,7,0,0,0,75,0,0,5,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,15,0,0,7,130,0,16,0,1,0,0,0,70,0,16,0,6,0,0,0,70,0,16,0,6,0,0,0,75,0,0,5,130,0,16,0,1,0,0,0,58,0,16,0,1,0,0,0,15,0,0,7,130,0,16,0,2,0,0,0,150,5,16,0,8,0,0,0,150,5,16,0,8,0,0,0,75,0,0,5,130,0,16,0,2,0,0,0,58,0,16,0,2,0,0,0,24,0,0,7,18,0,16,0,3,0,0,0,58,0,16,0,1,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,58,0,16,0,1,0,0,0,55,0,0,9,18,0,16,0,0,0,0,0,10,0,16,0,3,0,0,0,1,64,0,0,0,0,0,0,10,0,16,0,0,0,0,0,56,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,58,0,16,0,2,0,0,0,24,0,0,7,130,0,16,0,1,0,0,0,58,0,16,0,2,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,58,0,16,0,2,0,0,0,55,0,0,9,18,0,16,0,0,0,0,0,58,0,16,0,1,0,0,0,1,64,0,0,0,0,128,63,10,0,16,0,0,0,0,0,56,0,0,7,98,0,16,0,4,0,0,0,6,0,16,0,0,0,0,0,86,6,16,0,8,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,4,0,0,0,56,0,0,7,114,0,16,0,4,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,4,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,4,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,3,0,0,0,0,0,0,8,114,0,16,0,3,0,0,0,70,2,16,128,65,0,0,0,5,0,0,0,70,2,16,0,4,0,0,0,50,0,0,11,114,0,16,0,2,0,0,0,166,138,48,0,5,0,0,0,6,0,0,0,0,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,5,0,0,0,21,0,0,1,56,0,0,9,114,0,16,0,3,0,0,0,86,5,16,0,2,0,0,0,70,130,48,0,5,0,0,0,6,0,0,0,2,0,0,0,50,0,0,11,178,0,16,0,2,0,0,0,6,0,16,0,2,0,0,0,70,136,48,0,5,0,0,0,6,0,0,0,1,0,0,0,70,8,16,0,3,0,0,0,50,0,0,11,114,0,16,0,2,0,0,0,166,10,16,0,2,0,0,0,70,130,48,0,5,0,0,0,6,0,0,0,3,0,0,0,70,3,16,0,2,0,0,0,0,0,0,9,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,70,130,48,0,5,0,0,0,6,0,0,0,4,0,0,0,16,0,0,11,18,0,16,0,0,0,0,0,70,2,16,128,129,0,0,0,1,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,16,0,0,11,34,0,16,0,0,0,0,0,150,7,16,128,129,0,0,0,0,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,49,0,0,7,66,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,31,0,4,3,42,0,16,0,0,0,0,0,14,0,0,7,130,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,18,0,0,1,16,0,0,11,66,0,16,0,0,0,0,0,70,2,16,128,129,0,0,0,2,0,0,0,2,64,0,0,10,190,89,62,75,21,55,63,145,217,147,61,0,0,0,0,0,0,0,8,18,0,16,0,0,0,0,0,26,0,16,128,65,0,0,0,0,0,0,0,10,0,16,0,0,0,0,0,52,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,0,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,49,0,0,7,34,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,42,0,16,0,0,0,0,0,14,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,1,0,0,7,130,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,21,0,0,1,56,0,0,7,114,0,16,0,0,0,0,0,246,15,16,0,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,34,0,16,0,3,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,66,0,16,0,3,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,0,0,0,0,50,32,0,15,114,0,16,0,0,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,3,0,0,0,70,2,16,128,129,0,0,0,3,0,0,0,56,0,0,10,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,18,0,16,0,3,0,0,0,2,64,0,0,82,129,87,62,137,42,75,63,206,110,133,187,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,18,0,16,0,4,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,34,0,16,0,4,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,18,0,16,0,0,0,0,0,2,64,0,0,177,14,211,62,23,77,9,63,9,185,82,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,0,0,0,0,2,64,0,0,59,253,88,62,83,66,46,63,240,242,219,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,0,0,0,0,2,64,0,0,236,215,180,61,116,61,144,62,73,70,33,63,0,0,0,0,70,2,16,0,2,0,0,0,50,32,0,15,114,0,16,0,2,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,255,255,127,127,255,255,127,127,255,255,127,127,0,0,0,0,2,64,0,0,0,0,0,63,0,0,0,63,0,0,0,63,0,0,0,0,50,0,0,15,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,2,64,0,0,0,0,0,64,0,0,0,64,0,0,0,64,0,0,0,0,2,64,0,0,0,0,128,191,0,0,128,191,0,0,128,191,0,0,0,0,47,0,0,6,114,0,16,0,0,0,0,0,70,2,16,128,129,0,0,0,0,0,0,0,56,0,0,10,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,171,170,170,62,171,170,170,62,171,170,170,62,0,0,0,0,25,0,0,5,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,56,0,0,7,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,2,0,0,0,2,64,0,0,14,47,253,63,14,110,27,192,56,180,230,62,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,66,0,16,0,2,0,0,0,2,64,0,0,180,52,212,60,187,99,72,63,96,5,79,191,0,0,0,0,70,2,16,0,0,0,0,0,15,0,0,7,18,0,16,0,0,0,0,0,70,0,16,0,4,0,0,0,70,0,16,0,4,0,0,0,15,0,0,7,34,0,16,0,0,0,0,0,150,5,16,0,2,0,0,0,150,5,16,0,2,0,0,0,75,0,0,5,50,0,16,0,0,0,0,0,70,0,16,0,0,0,0,0,24,0,0,7,66,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,1,64,0,0,0,0,0,0,14,0,0,7,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,26,0,16,0,0,0,0,0,55,0,0,9,18,0,16,0,0,0,0,0,42,0,16,0,0,0,0,0,1,64,0,0,0,0,128,63,10,0,16,0,0,0,0,0,56,0,0,7,98,0,16,0,3,0,0,0,6,0,16,0,0,0,0,0,86,6,16,0,2,0,0,0,16,0,0,10,18,0,16,0,0,0,0,0,2,64,0,0,0,0,128,63,201,236,202,62,169,251,92,62,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,34,0,16,0,0,0,0,0,2,64,0,0,0,0,128,63,140,48,216,189,250,197,130,189,0,0,0,0,70,2,16,0,3,0,0,0,16,0,0,10,66,0,16,0,0,0,0,0,2,64,0,0,0,0,128,63,123,67,183,189,102,79,165,191,0,0,0,0,70,2,16,0,3,0,0,0,56,0,0,7,114,0,16,0,2,0,0,0,70,2,16,0,0,0,0,0,70,2,16,0,0,0,0,0,56,0,0,7,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,18,0,16,0,2,0,0,0,2,64,0,0,171,116,130,64,140,177,83,192,98,131,108,62,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,34,0,16,0,2,0,0,0,2,64,0,0,45,92,162,191,68,6,39,64,106,193,174,190,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,66,0,16,0,2,0,0,0,2,64,0,0,83,127,137,187,62,19,52,191,30,147,218,63,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,18,0,16,0,0,0,0,0,2,64,0,0,244,243,28,63,250,213,173,62,245,16,66,61,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,34,0,16,0,0,0,0,0,2,64,0,0,186,193,143,61,43,150,106,63,115,103,92,60,0,0,0,0,70,2,16,0,2,0,0,0,16,0,0,10,66,0,16,0,0,0,0,0,2,64,0,0,8,226,168,60,30,102,224,61,44,172,94,63,0,0,0,0,70,2,16,0,2,0,0,0,52,0,0,10,114,0,16,0,0,0,0,0,70,2,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,16,0,0,10,18,0,16,0,1,0,0,0,2,64,0,0,28,63,218,63,197,45,31,191,161,131,170,189,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,34,0,16,0,1,0,0,0,2,64,0,0,240,97,5,190,228,5,146,63,219,210,44,188,0,0,0,0,70,2,16,0,0,0,0,0,16,0,0,10,66,0,16,0,1,0,0,0,2,64,0,0,176,162,196,188,113,16,4,190,153,148,147,63,0,0,0,0,70,2,16,0,0,0,0,0,21,0,0,1,1,0,0,12,50,0,16,0,0,0,0,0,2,64,0,0,8,0,0,0,16,0,0,0,0,0,0,0,0,0,0,0,6,128,48,0,8,0,0,0,9,0,0,0,0,0,0,0,86,0,0,5,50,0,16,0,0,0,0,0,70,0,16,0,0,0,0,0,57,0,0,10,50,0,16,0,0,0,0,0,70,0,16,0,0,0,0,0,2,64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,0,4,3,10,0,16,0,0,0,0,0,16,32,0,9,18,0,16,0,2,0,0,0,70,2,16,0,1,0,0,0,70,130,48,0,6,0,0,0,7,0,0,0,0,0,0,0,16,32,0,9,34,0,16,0,2,0,0,0,70,2,16,0,1,0,0,0,70,130,48,0,6,0,0,0,7,0,0,0,1,0,0,0,16,32,0,9,66,0,16,0,2,0,0,0,70,2,16,0,1,0,0,0,70,130,48,0,6,0,0,0,7,0,0,0,2,0,0,0,54,0,0,5,114,0,16,0,1,0,0,0,70,2,16,0,2,0,0,0,21,0,0,1,31,0,4,3,26,0,16,0,0,0,0,0,56,0,0,9,50,0,16,0,0,0,0,0,70,16,16,0,0,0,0,0,230,138,48,0,0,0,0,0,0,0,0,0,23,0,0,0,72,0,0,13,242,0,16,0,2,0,0,0,70,0,16,0,0,0,0,0,70,126,32,0,5,0,0,0,5,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,56,0,0,9,242,0,16,0,3,0,0,0,70,14,16,0,2,0,0,0,70,142,48,0,7,0,0,0,8,0,0,0,0,0,0,0,72,0,0,13,18,0,16,0,0,0,0,0,70,0,16,0,0,0,0,0,70,126,32,0,6,0,0,0,6,0,0,0,0,96,32,0,0,0,0,0,0,0,0,0,1,64,0,0,0,0,0,0,50,32,0,13,18,0,16,0,0,0,0,0,10,0,16,0,0,0,0,0,10,128,48,0,7,0,0,0,8,0,0,0,1,0,0,0,26,128,48,0,7,0,0,0,8,0,0,0,1,0,0,0,56,0,0,7,18,0,16,0,0,0,0,0,58,0,16,0,3,0,0,0,10,0,16,0,0,0,0,0,49,0,0,10,226,0,16,0,0,0,0,0,6,9,16,0,3,0,0,0,2,64,0,0,0,0,0,0,0,0,0,63,0,0,0,63,0,0,0,63,56,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,1,0,0,0,70,2,16,0,3,0,0,0,0,0,0,7,114,0,16,0,3,0,0,0,70,2,16,0,3,0,0,0,70,2,16,0,3,0,0,0,50,0,0,15,114,0,16,0,2,0,0,0,70,2,16,128,65,0,0,0,2,0,0,0,70,130,48,0,7,0,0,0,8,0,0,0,0,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,0,0,0,7,114,0,16,0,2,0,0,0,70,2,16,0,2,0,0,0,70,2,16,0,2,0,0,0,0,0,0,11,114,0,16,0,4,0,0,0,70,2,16,128,65,0,0,0,1,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,50,0,0,13,114,0,16,0,2,0,0,0,70,2,16,128,65,0,0,0,2,0,0,0,70,2,16,0,4,0,0,0,2,64,0,0,0,0,128,63,0,0,128,63,0,0,128,63,0,0,0,0,55,0,0,9,226,0,16,0,0,0,0,0,86,14,16,0,0,0,0,0,6,9,16,0,3,0,0,0,6,9,16,0,2,0,0,0,0,0,0,8,226,0,16,0,0,0,0,0,6,9,16,128,65,0,0,0,1,0,0,0,86,14,16,0,0,0,0,0,50,0,0,9,114,0,16,0,1,0,0,0,6,0,16,0,0,0,0,0,150,7,16,0,0,0,0,0,70,2,16,0,1,0,0,0,21,0,0,1,54,0,0,5,114,32,16,0,0,0,0,0,70,2,16,0,1,0,0,0,54,0,0,5,130,32,16,0,0,0,0,0,1,64,0,0,0,0,0,0,62,0,0,1};
++}
+diff --git a/src/mods/hdr/LensFlareShaderPatch.hpp b/src/mods/hdr/LensFlareShaderPatch.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae0c5d2b58213e82f3c95d3c3436e2b0104a8095
+--- /dev/null
++++ b/src/mods/hdr/LensFlareShaderPatch.hpp
+@@ -0,0 +1,93 @@
++// DMC5 lens-flare occlusion stabilization. Exact VS allowlist; roots/signatures unchanged.
++#pragma once
++#include "DxbcHash.hpp"
++#include <array>
++#include <algorithm>
++#include <vector>
++#include <cstring>
++#include <cmath>
++#include <cstdint>
++namespace hdr_curve::lensflare {
++inline constexpr std::array<uint32_t,3> hashes{0x6C9931BFu,0xEA568604u,0x365F15BCu};
++inline uint32_t crc(const uint8_t* p,size_t n) { uint32_t c=~0u;for(size_t i=0;i<n;++i){c^=p[i];for(int j=0;j<8;++j)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}return ~c; }
++inline uint32_t read(const uint8_t* p){uint32_t v;std::memcpy(&v,p,4);return v;}
++inline void put(std::vector<uint8_t>& b,size_t at,uint32_t v){std::memcpy(b.data()+at,&v,4);}
++inline int target(const uint8_t* p,size_t n) {if(!p||n<32)return -1;auto h=crc(p,n);for(int i=0;i<3;++i)if(h==hashes[i])return i;return -1;}
++inline float radical(unsigned i,unsigned base){float f=1.0f,v=0;while(i){f/=base;v+=f*(i%base);i/=base;}return v;}
++// Match the actual FSR pixel offsets, not a guessed frame-counter phase.
++inline std::array<float,2> phase(unsigned i){return {0.5f-radical(i+1,2),0.5f-radical(i+1,3)};}
++inline int match(float x,float y){for(unsigned i=0;i<8;++i){auto p=phase(i);if(std::abs(x-p[0])<0.00001f&&std::abs(y-p[1])<0.00001f)return int(i);}return -1;}
++inline constexpr unsigned variant_count = 8;
++// Fail closed unless the native-AA depth grid and default projection scales match.
++inline bool compatible(unsigned render_w,unsigned render_h,unsigned depth_w,unsigned depth_h,
++                       unsigned output_w,unsigned output_h,float scale_x,float scale_y) {
++ return render_w>0 && render_h>0 && render_w==depth_w && render_h==depth_h &&
++        render_w==output_w && render_h==output_h && scale_x==2.0f && scale_y==-2.0f;
++}
++// Current UV-space phase (+x,+y), 16 nonzero ring samples, four linear-PCF taps.
++inline std::vector<uint8_t> patch(const uint8_t* data,size_t size,unsigned phase_index) {
++ if(phase_index>=variant_count||target(data,size)<0||size>1024*1024||read(data+24)!=size)return {};
++ const auto jitter=phase(phase_index);const float jx=jitter[0],jy=jitter[1];
++ std::array<uint8_t,16> digest{};dxbc_hash::ComputeHashRetail(data+20,uint32_t(size-20),digest.data());
++ if(std::memcmp(data+4,digest.data(),16))return {};
++ const uint32_t count=read(data+28);if(count>64||32+4*count>size)return {};
++ size_t section=0,section_size=0;unsigned sections=0;
++ for(unsigned i=0;i<count;++i){size_t o=read(data+32+4*i);if(o>size-8)return {};size_t len=read(data+o+4);if(len>size-o-8)return {};if(!std::memcmp(data+o,"SHEX",4)||!std::memcmp(data+o,"SHDR",4)){section=o;section_size=len;++sections;}}
++ if(sections!=1||section_size<8||section_size%4)return {};
++ std::vector<uint32_t> old(section_size/4);std::memcpy(old.data(),data+section+8,section_size);
++ if(old[1]!=old.size())return {};
++ std::vector<uint32_t> words{old[0],0};unsigned samples=0,decl=0,cbdecl=0,countpatch=0;
++ for(size_t at=2;at<old.size();){
++  unsigned op=old[at]&0x7ff,len=(old[at]>>24)&0x7f;
++  if(op==53){if(at+1>=old.size())return {};len=old[at+1];}
++  if(!len||len>old.size()-at)return {};
++  std::vector<uint32_t> ins(old.begin()+at,old.begin()+at+len);
++  if(op==104){if(len!=2||ins[1]!=8)return {};ins[1]=11;++decl;}
++  if(op==89&&len==4&&ins[2]==0){if(ins[1]!=0x00208e46||ins[3]!=11)return {};ins[3]=24;++cbdecl;}
++  if(op==84){
++   // Exact umin r2.x, cb2[2].x, l(16), replaced with movc preserving zero.
++   const std::array<uint32_t,8> expected{0x08000054,0x00100012,2,0x0020800a,2,2,0x00004001,16};
++   if(ins.size()!=expected.size()||!std::equal(ins.begin(),ins.end(),expected.begin()))return {};
++   ins={0x0a000037,0x00100012,2,0x0020800a,2,2,0x00004001,16,0x00004001,0};++countpatch;
++  }
++  if(op==71){
++   // Exact captured sample_c_lz encoding: temp destination/UV, t0/s0, temp compare.
++   if(len!=13||ins[0]!=0x8d000047||ins[1]!=0x800000c2||ins[2]!=0x00155543||
++      (ins[5]&0xffff0000)!=0x00100000||ins[6]>=8||ins[7]!=0x00107006||ins[8]!=0||ins[9]!=0x00106000||ins[10]!=0)return {};
++   // mad r8.xy, l(jx,jy,0,0), cb0[23].zwzz, original_uv
++   // cb0[23].zw == reflected SceneInfo.screenInverseSize; follows resolution changes.
++   auto uv=[&](float dx,float dy){
++    uint32_t bx,by;std::memcpy(&bx,&dx,4);std::memcpy(&by,&dy,4);
++    const std::array<uint32_t,13> mad{0x0d000032,0x00100032,8,0x00004002,bx,by,0,0,0x00208ae6,0,23,ins[5],ins[6]};
++    words.insert(words.end(),mad.begin(),mad.end());
++   };
++   ++samples;
++   {
++    // Comparison-filtered depth taps; retain original UV/compare registers
++    // until the final average, including the fallback sample whose dest is r0.z.
++    const std::array<std::array<float,2>,4> offsets4{{{-1,-1},{1,-1},{-1,1},{1,1}}};
++    for(unsigned tap=0;tap<4;++tap){
++     uv(jx+offsets4[tap][0],jy+offsets4[tap][1]);
++     auto sample=ins;sample[3]=0x00100012;sample[4]=10;sample[5]=0x00100046;sample[6]=8;
++     words.insert(words.end(),sample.begin(),sample.end());
++     if(tap==0){const std::array<uint32_t,5> mov{0x05000036,0x00100012,9,0x00100006,10};words.insert(words.end(),mov.begin(),mov.end());}
++     else {const std::array<uint32_t,7> add{0x07000000,0x00100012,9,0x00100006,9,0x00100006,10};words.insert(words.end(),add.begin(),add.end());}
++    }
++    constexpr uint32_t weight_bits=0x3e800000; // 1/4
++    const std::array<uint32_t,10> average{0x0a000038,ins[3],ins[4],0x00100006,9,0x00004002,weight_bits,weight_bits,weight_bits,weight_bits};
++    words.insert(words.end(),average.begin(),average.end());at+=len;continue;
++   }
++  }
++  words.insert(words.end(),ins.begin(),ins.end());at+=len;
++ }
++ if(samples!=17||decl!=1||cbdecl!=1||countpatch!=1)return {};
++ words[1]=uint32_t(words.size());const auto extra=words.size()*4-section_size;
++ std::vector<uint8_t> out(data,data+section+8);out.resize(out.size()+words.size()*4);
++ std::memcpy(out.data()+section+8,words.data(),words.size()*4);
++ out.insert(out.end(),data+section+8+section_size,data+size);
++ put(out,section+4,uint32_t(words.size()*4));put(out,24,uint32_t(out.size()));
++ for(unsigned i=0;i<count;++i){auto o=read(data+32+4*i);if(o>section)put(out,32+4*i,uint32_t(o+extra));}
++ dxbc_hash::ComputeHashRetail(out.data()+20,uint32_t(out.size()-20),out.data()+4);
++ return out;
++}
 +}
 diff --git a/src/mods/hdr/deck_curve_core.hpp b/src/mods/hdr/deck_curve_core.hpp
 new file mode 100644

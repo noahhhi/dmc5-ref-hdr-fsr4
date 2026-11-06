@@ -124,7 +124,7 @@ function Get-AmdComponent([string]$Dest) {
 }
 '''.replace('SOURCE_JSON',psquote(json.dumps(source))).replace('META_JSON',psquote(json.dumps(fixture_meta)))
 ps=(root/'tools/optional-components.ps1').read_text().replace('try { Invoke-OptionalComponents }',ps_overrides+'\ntry { Invoke-OptionalComponents }')
-archive=root/'release/dist/dmc5-ref-hdr-fsr4-v1.0.0.zip'
+archive=root/'release/dist/dmc5-ref-hdr-fsr4-v1.1.0.zip'
 with zipfile.ZipFile(archive) as z:files={n:z.read(n) for n in z.namelist()}
 files['TOOLS/optional-components.py']=py.encode();files['TOOLS/optional-components.ps1']=ps.encode();files.pop('SHA256SUMS')
 files['SHA256SUMS']=''.join(hashlib.sha256(v).hexdigest()+'  '+k+'\n' for k,v in sorted(files.items())).encode()

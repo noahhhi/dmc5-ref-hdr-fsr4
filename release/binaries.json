@@ -1,7 +1,7 @@
 {
   "dinput8.dll": {
-    "sha256": "736c22277d55021e9cc1d277f6cf5f54b0f9f88d3c5b7eb6953bc321c51e7bca",
-    "bytes": 28721664,
+    "sha256": "55546c16d9b8548b6aa7f9cd1c13c9a615eab540d887979f34c555a362c4e6e8",
+    "bytes": 28752896,
     "source": "Custom REFramework, baseline 8c209b1f79e27fbe96724bf1486b418646d11a77 + patches/reframework.patch",
     "license": "MIT + embedded third-party notices"
   },

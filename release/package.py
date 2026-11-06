@@ -4,7 +4,7 @@ from pathlib import Path
 import argparse, hashlib, io, json, re, zipfile
 root = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
-p.add_argument('--version', default='v1.0.0')
+p.add_argument('--version', default='v1.1.0')
 p.add_argument('--payload', type=Path, default=root/'release/payload')
 a = p.parse_args()
 if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', a.version): p.error('Invalid version')
