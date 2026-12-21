@@ -17,7 +17,7 @@ for name in required:
         raise SystemExit('Input does not match reviewed manifest: '+name)
     files[name] = data
 files['README_INSTALL.txt'] = (root/'release/README_INSTALL.txt').read_bytes()
-files['LICENSES/Project-MIT.txt'] = (root/'LICENSE').read_bytes()
+files['LICENSES/Project-MITNC-1.0.txt'] = (root/'LICENSE').read_bytes()
 for folder, prefix in [(root/'LICENSES','LICENSES'),(root/'src/shim','LICENSES/FSR4Injector-source')]:
     for path in sorted(folder.rglob('*')):
         if path.is_file() and not path.is_symlink(): files[prefix+'/'+path.relative_to(folder).as_posix()] = path.read_bytes()

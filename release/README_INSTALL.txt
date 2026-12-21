@@ -52,7 +52,7 @@ Downloaded components are recorded in the same backup with URL, version and SHA2
 uninstall restores original DLLs or deletes only newly introduced files.
 TOOLS contains hash-verified installer helpers, not runtime game components.
 
-Licenses: our increments MIT (noahhhi); REFramework MIT (praydog); RenoDX MIT
+Licenses: our independently owned increments MITNC-1.0 (noahhhi); REFramework MIT (praydog); RenoDX MIT
 (clshortfuse / Carlos Lopez Jr.; DMC5 port Musa Haji). AMD SDK 2.3.0 loader and
 upscaler use AMD's BINARY REDISTRIBUTION license, not MIT. amdxc64.dll is the
 UNMODIFIED LGPL-2.1-or-later FSR4Injector shim from commit
